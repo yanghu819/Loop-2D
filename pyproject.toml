@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loop2d"
-version = "0.2.0"
+version = "0.2.1"
 description = "2D-AttnRes: Matrix-Free Unified 2D Attention Residual Pool (+0 B KV, 100% AdamW)."
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

@@ -369,6 +369,53 @@ if _HAS_TRITON:
         tl.store(OutPtr + b * C + cols, out.to(OutPtr.dtype.element_ty), mask=mask)
 
     @triton.jit
+    def _dyn_sconv_decode_step_kernel(
+        XPtr,
+        StPtr,
+        SWPtr,
+        DWPtr,
+        MaskPtr,
+        OutPtr,
+        C: tl.constexpr,
+        H: tl.constexpr,
+        D_H: tl.constexpr,
+        INV_SCALE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        cols = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = cols < C
+        xf_raw = tl.load(XPtr + b * C + cols, mask=mask, other=0.0).to(tl.float32)
+        res = xf_raw
+        if HAS_MASK:
+            mb = tl.load(MaskPtr + b).to(tl.float32)
+            xf = xf_raw * mb
+        else:
+            xf = xf_raw
+        st_base = StPtr + b * (C * 3) + cols * 3
+        st0 = tl.load(st_base + 0, mask=mask, other=0.0)
+        st1 = tl.load(st_base + 1, mask=mask, other=0.0)
+        st2 = tl.load(st_base + 2, mask=mask, other=0.0)
+        sw0 = tl.load(SWPtr + 0 * C + cols, mask=mask, other=0.0).to(tl.float32)
+        sw1 = tl.load(SWPtr + 1 * C + cols, mask=mask, other=0.0).to(tl.float32)
+        sw2 = tl.load(SWPtr + 2 * C + cols, mask=mask, other=0.0).to(tl.float32)
+        sw3 = tl.load(SWPtr + 3 * C + cols, mask=mask, other=0.0).to(tl.float32)
+        h_idx = cols // D_H
+        dw_base = DWPtr + b * (H * 4) + h_idx * 4
+        dw0 = tl.load(dw_base + 0, mask=mask, other=0.0).to(tl.float32)
+        dw1 = tl.load(dw_base + 1, mask=mask, other=0.0).to(tl.float32)
+        dw2 = tl.load(dw_base + 2, mask=mask, other=0.0).to(tl.float32)
+        dw3 = tl.load(dw_base + 3, mask=mask, other=0.0).to(tl.float32)
+        conv_y = xf * (sw0 + dw0) + st2 * (sw1 + dw1) + st1 * (sw2 + dw2) + st0 * (sw3 + dw3)
+        out = (conv_y + res) * INV_SCALE
+        tl.store(st_base + 0, st1, mask=mask)
+        tl.store(st_base + 1, st2, mask=mask)
+        tl.store(st_base + 2, xf, mask=mask)
+        tl.store(OutPtr + b * C + cols, out.to(OutPtr.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _l2_clip_kernel(
         XPtr,
         ScalePtr,
@@ -1020,6 +1067,35 @@ class Inkling2DynamicShortConv(nn.Module):
         vis_idx: int = 0,
         seq_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            _HAS_TRITON
+            and _RBA_TRITON_SCONV
+            and x.is_cuda
+            and cache is not None
+            and (not torch.is_grad_enabled())
+            and x.shape[1] == 1
+            and self.k_sz == 4
+        ):
+            st = cache.conv_states[vis_idx][self.conv_idx]
+            sw = self.static_weight
+            if st.is_contiguous() and st.dtype == torch.float32 and sw.is_contiguous():
+                RBA_COUNTERS["triton_sconv_hits"] += 1
+                xc = x if x.is_contiguous() else x.contiguous()
+                B, _, C = xc.shape
+                dw_raw = self.weight_proj(dynamic_input)
+                dwc = dw_raw if dw_raw.is_contiguous() else dw_raw.contiguous()
+                out = torch.empty_like(xc)
+                if B > 0:
+                    has_m = cache.cur_conv_mask is not None
+                    mc = cache.cur_conv_mask.float().contiguous() if has_m else xc
+                    blk_c = 256
+                    _dyn_sconv_decode_step_kernel[(B, triton.cdiv(C, blk_c))](
+                        xc, st, sw, dwc, mc, out,
+                        C=C, H=self.num_heads, D_H=C // self.num_heads,
+                        INV_SCALE=1.0 / 3.0, HAS_MASK=has_m, BLOCK_C=blk_c, num_warps=4,
+                    )
+                return out
+
         dt = x.dtype
         B, T, C = x.shape
         dw = self.weight_proj(dynamic_input).float().view(B, T, self.num_heads, 1, self.k_sz)
@@ -2421,6 +2497,7 @@ class _LoopedMoECUDAGraphRunner:
         self.ws1_buf: torch.Tensor | None = None
         self.logits_buf: torch.Tensor | None = None
 
+    @torch.no_grad()
     def _capture(
         self,
         cur_pos: torch.Tensor,
@@ -2521,6 +2598,7 @@ class _LoopedMoECUDAGraphRunner:
         self.captured_B = B
         self.captured_cap = self.cache.full_cap
 
+    @torch.no_grad()
     def step(
         self,
         next_tok: torch.Tensor,

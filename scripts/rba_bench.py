@@ -147,6 +147,22 @@ def run_op_and_numerics_gates(rba_dir: Path, out_dir: Path) -> dict:
         assert sc_rel < 1e-3 and st_rel < 1e-6, f"SConv mismatch: y={sc_rel}, st={st_rel}"
         res["triton_sconv_check"] = {"out_rel_l2": sc_rel, "state_rel_l2": st_rel}
 
+        dsc_mod = m_ring.model.layers[5].self_attn.k_proj.sconv
+        dsc_mod.static_weight.normal_(0, 0.2)
+        dsc_mod.weight_proj.weight.normal_(0, 0.2)
+        c_sc_ref.conv_states[5][0].normal_(0, 0.5)
+        c_sc_cand.conv_states[5][0].copy_(c_sc_ref.conv_states[5][0])
+        x_dsc = torch.randn(4, 1, cfg.num_key_value_heads * cfg.head_dim, device=dev, dtype=torch.bfloat16)
+        dyn_in = torch.randn(4, 1, 256, device=dev, dtype=torch.bfloat16)
+        lm_mod._RBA_TRITON_SCONV = False
+        y_dsc_ref = dsc_mod(x_dsc, dyn_in, cache=c_sc_ref, vis_idx=5)
+        lm_mod._RBA_TRITON_SCONV = True
+        y_dsc_cand = dsc_mod(x_dsc, dyn_in, cache=c_sc_cand, vis_idx=5)
+        dsc_rel = _rel_l2(y_dsc_cand, y_dsc_ref)
+        dst_rel = _rel_l2(c_sc_cand.conv_states[5][0], c_sc_ref.conv_states[5][0])
+        assert dsc_rel < 1e-3 and dst_rel < 1e-6, f"DynSConv mismatch: y={dsc_rel}, st={dst_rel}"
+        res["triton_dyn_sconv_check"] = {"out_rel_l2": dsc_rel, "state_rel_l2": dst_rel}
+
         l2_mod = m_ring.model.layers[5].self_attn.q_proj.norm  # global layer with log_scaling=True
         l2_mod.scale.normal_(1.0, 0.1)
         x_l2 = torch.randn(4, 3, 8, 32, device=dev, dtype=torch.bfloat16) * 10.0
@@ -328,26 +344,27 @@ hc = model._zero_carry(B, 1, torch.bfloat16, dev)
 tok = torch.randint(10, 1000, (B, 1), device=dev)
 runner = _LoopedMoECUDAGraphRunner(model, cache, True, 2, ctx_len)
 
-# Warmup + capture
-for _ in range(8):
-    _, hc, _ = runner.step(tok, cur_pos, hc, None)
-torch.cuda.synchronize()
-
-windows = []
-for _ in range(2):
-    t0 = time.perf_counter()
-    for _ in range(48):
+with torch.no_grad():
+    # Warmup + capture
+    for _ in range(8):
         _, hc, _ = runner.step(tok, cur_pos, hc, None)
     torch.cuda.synchronize()
-    windows.append((time.perf_counter() - t0) / 48.0 * 1000.0)
 
-trace_p = {trace_out!r}
-if trace_p:
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) as prof:
-        for _ in range(4):
+    windows = []
+    for _ in range(2):
+        t0 = time.perf_counter()
+        for _ in range(48):
             _, hc, _ = runner.step(tok, cur_pos, hc, None)
         torch.cuda.synchronize()
-    prof.export_chrome_trace(trace_p)
+        windows.append((time.perf_counter() - t0) / 48.0 * 1000.0)
+
+    trace_p = {trace_out!r}
+    if trace_p:
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) as prof:
+            for _ in range(4):
+                _, hc, _ = runner.step(tok, cur_pos, hc, None)
+            torch.cuda.synchronize()
+        prof.export_chrome_trace(trace_p)
 
 Path({out_json!r}).write_text(json.dumps({{
     "rba_on": {rba_on!r},
