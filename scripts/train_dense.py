@@ -166,6 +166,8 @@ def evaluate_multipass(
     res["val_asst_tokens"] = tot_t
     if model.has_carry:
         res["min_nll"] = min(res[f"nll@K{k}"] for k in eval_passes)
+        if "nll@K8" in res and "nll@K3" in res:
+            res["flatness_K8_minus_K3"] = res["nll@K8"] - res["nll@K3"]
         if "nll@K8" in res and "nll@K4" in res:
             res["flatness_K8_minus_K4"] = res["nll@K8"] - res["nll@K4"]
         if "nll@K8" in res and "nll@K6" in res:
@@ -247,11 +249,14 @@ def main() -> None:
     p.add_argument("--data-dir", type=Path, required=True, help="Packed SFT dataset directory")
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for logs & checkpoints")
     p.add_argument("--mode", choices=list(AttnRes2DDense.VALID_MODES), default="attnres_2d")
+    p.add_argument("--l-out", type=int, default=None, help="Write boundary layer (default: 3L/4)")
+    p.add_argument("--vec-heads", type=int, default=16, help="Number of heads for 1-gate convex Lerp write")
     p.add_argument("--attn-impl", choices=["flash_attention_2", "sdpa"], default="flash_attention_2")
     p.add_argument("--passes", type=int, default=4, help="Jacobi passes K (default: 4)")
+    p.add_argument("--stochastic-passes", type=str, default="", help="Optional comma-separated pass counts, e.g. '3,4'")
     p.add_argument("--backprop-last", type=int, default=2, help="Backprop through last M passes (default: 2)")
-    p.add_argument("--lr-base", type=float, default=8e-6)
-    p.add_argument("--lr-query", type=float, default=3e-4)
+    p.add_argument("--lr-base", type=float, default=3e-5)
+    p.add_argument("--lr-query", type=float, default=1e-3)
     p.add_argument("--lr-scalar", type=float, default=1e-2)
     p.add_argument("--total-tokens", type=int, default=500_000_000)
     p.add_argument("--global-seqs-per-step", type=int, default=16)
@@ -294,7 +299,9 @@ def main() -> None:
         (args.out_dir / "run_args.json").write_text(json.dumps(vars(args), indent=2, default=str))
 
     base = AutoModelForCausalLM.from_pretrained(load_path, torch_dtype=torch.float32, attn_implementation=args.attn_impl).to(device)
-    raw_model = AttnRes2DDense(base, mode=args.mode, grad_checkpoint=True).to(device)
+    raw_model = AttnRes2DDense(
+        base, mode=args.mode, l_out=args.l_out, vec_heads=args.vec_heads, grad_checkpoint=True,
+    ).to(device)
     if resuming:
         raw_model.load_extra(resume_ckpt, map_location="cpu")
 
@@ -336,7 +343,10 @@ def main() -> None:
     t_run = time.perf_counter()
     log_path = args.out_dir / "metrics.jsonl"
 
+    pass_choices = [int(x) for x in args.stochastic_passes.split(",") if x.strip()] if args.stochastic_passes else [args.passes]
+
     for step in range(start_step, total_steps):
+        step_passes = pass_choices[step % len(pass_choices)]
         t_st = time.perf_counter()
         mult = lr_mult_sqrt_decay(step, total_steps)
         for g, blr in zip(optimizer.param_groups, base_lrs):
@@ -354,7 +364,7 @@ def main() -> None:
             with sync_ctx:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                     out = ddp_model(
-                        ids, passes=args.passes, backprop_last=args.backprop_last,
+                        ids, passes=step_passes, backprop_last=min(args.backprop_last, step_passes),
                         doc_start_mask=doc, return_hidden=True, labels=lbl, loss_fn=loss_fn,
                     )
                     loss = out["loss"] / grad_accum
@@ -367,7 +377,7 @@ def main() -> None:
 
         dt = time.perf_counter() - t_st
         step_1 = step + 1
-        if (step_1 % args.log_every == 0 or step_1 == total_steps) and is_main(rank):
+        if (step_1 % args.log_every == 0 or step_1 == 1 or step_1 == total_steps) and is_main(rank):
             tps = toks_per_step / max(dt, 1e-6)
             mem_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
             rec = {

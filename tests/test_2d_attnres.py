@@ -11,6 +11,13 @@ Verifies every mathematical invariant on CPU in <10 seconds:
 """
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -170,7 +177,8 @@ def test_looped_moe_step0_identity_parity_and_doc_isolation() -> None:
         m.has_carry = True
     assert float((l_2d_s0 - l_std).abs().max().item()) == 0.0
 
-    # 2. Non-trivial weights: K=T parallel == exact 1-token sequential recurrence
+    # 2. Non-trivial weights: K=T parallel == exact 1-token sequential recurrence (with T=18 > rel_extent=12!)
+    x_long = torch.randint(0, 96, (2, 18))
     with torch.no_grad():
         m.g_h_pre_att.normal_(std=0.2)
         m.g_h_pre_mlp.normal_(std=0.2)
@@ -181,9 +189,9 @@ def test_looped_moe_step0_identity_parity_and_doc_isolation() -> None:
         m.g_h_final.fill_(0.15)
         m.g_h_msg0.normal_(std=0.3)
         m.g_h_msg_pool.normal_(std=0.2)
-        l_par = m.forward_multipass(x, passes=x.shape[1], backprop_last=1)["logits"]
-        l_seq = m.forward_exact_sequential(x, carry_cut=False)
-        l_cut = m.forward_exact_sequential(x, carry_cut=True)
+        l_par = m.forward_multipass(x_long, passes=x_long.shape[1], backprop_last=1)["logits"]
+        l_seq = m.forward_exact_sequential(x_long, carry_cut=False)
+        l_cut = m.forward_exact_sequential(x_long, carry_cut=True)
     assert float((l_par - l_seq).abs().max().item()) < 1e-4
     assert float((l_seq[:, 1:] - l_cut[:, 1:]).abs().max().item()) > 1e-3
 
@@ -202,8 +210,14 @@ def test_exact_production_parameter_counts() -> None:
     with torch.device("meta"):
         m_p1 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=1), mode="attnres_2d", attn_backend="eager")
         m_p2 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d", attn_backend="eager")
+        m_p3 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=3), mode="attnres_2d", attn_backend="eager")
+        m_pure_p1 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=1), mode="attnres_2d_pure", attn_backend="eager")
+        m_pure_p2 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d_pure", attn_backend="eager")
     assert m_p1.count_added_params() == 2448, f"Expected 2,448 scalars at P=1, got {m_p1.count_added_params()}"
     assert m_p2.count_added_params() == 2520, f"Expected 2,520 scalars at P=2, got {m_p2.count_added_params()}"
+    assert m_p3.count_added_params() == 2592, f"Expected 2,592 scalars at P=3, got {m_p3.count_added_params()}"
+    assert m_pure_p1.count_added_params() == 2352, f"Expected 2,352 scalars for Pure 1xD P=1, got {m_pure_p1.count_added_params()}"
+    assert m_pure_p2.count_added_params() == 2424, f"Expected 2,424 scalars for Pure 1xD P=2, got {m_pure_p2.count_added_params()}"
 
     # 2. Dense Qwen3-4B (36 layers, D=2560)
     cfg_q4b = DenseConfig(
@@ -225,3 +239,12 @@ def test_shift_carry_and_docstarts() -> None:
     assert torch.equal(s[0, 4], h[0, 3])
     pos = docstarts_to_position_ids(doc)
     assert pos.tolist() == [[0, 1, 2, 0, 1, 2]]
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            _fn()
+            print(f"  [PASS] {_name}", flush=True)
+    print("ALL 2D-ATTNRES CORE UNIT TESTS PASSED!", flush=True)

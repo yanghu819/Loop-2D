@@ -80,6 +80,7 @@ def extract_answer_section(decoded_text: str) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description="Exact Math & GPQA Evaluator for 26.4B Looped MoE 2D-AttnRes")
     p.add_argument("--ckpt", type=Path, required=True)
+    p.add_argument("--extra", type=Path, default=None, help="Optional standalone 10-15 KB attnres_2d_extra.pt cartridge")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--bench-dir", type=Path, required=True, help="Directory containing benchmark jsonl/parquet files")
     p.add_argument("--gpqa-path", type=Path, default=None, help="Path to gpqa_diamond train.jsonl (required for gpqa_diamond)")
@@ -115,8 +116,8 @@ def main() -> None:
 
     t_load = time.perf_counter()
     model = AttnRes2DLoopedMoE.from_bf16_dir(
-        args.ckpt, mode=args.mode, loop_num_passes=args.loop_passes,
-        grad_checkpoint=False, attn_backend="eager", dtype=torch.bfloat16, device=device,
+        args.ckpt, mode=args.mode, loop_num_passes=args.loop_passes, extra_path=args.extra,
+        grad_checkpoint=False, attn_backend="flex", dtype=torch.bfloat16, device=device,
     ).eval()
     print(f"[eval_looped_moe] rank={args.rank}/{args.world} mode={args.mode} P={args.loop_passes} cut={args.carry_cut} loaded in {time.perf_counter()-t_load:.1f}s", flush=True)
 
