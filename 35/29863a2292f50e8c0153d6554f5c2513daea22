@@ -1,0 +1,20 @@
+README.md
+  h_72b8bc3c6fc4c8 26,124,181-198
+loop2d/looped_moe.py
+  h_72b8bc3c6fc4c8 371-417,1070-1098,2500,2601
+pyproject.toml
+  h_72b8bc3c6fc4c8 7
+scripts/rba_bench.py
+  h_72b8bc3c6fc4c8 150-165,347-349,353-356,359-367
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3529863a2292f50e8c0153d6554f5c2513daea22",
+  "prompts": {},
+  "humans": {
+    "h_72b8bc3c6fc4c8": {
+      "author": "yanghu819 <yanghu819@users.noreply.github.com>"
+    }
+  }
+}
