@@ -188,8 +188,8 @@ def register_vllm_plugin() -> bool:
         BLOCK: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        k = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        k = tl.program_id(1).to(tl.int64)
         slot = tl.load(SlotPtr + t)
         pos = tl.load(PosPtr + t)
         req = tl.load(SeqIdxPtr + t)
@@ -216,8 +216,8 @@ def register_vllm_plugin() -> bool:
         HALF_D: tl.constexpr, BLOCK: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        k = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        k = tl.program_id(1).to(tl.int64)
         slot = tl.load(SlotPtr + t)
         valid = slot >= 0
         if HAS_WMASK:
@@ -298,7 +298,10 @@ def register_vllm_plugin() -> bool:
     def _init_min_buffers(self: Any, extra_path: Path) -> None:
         global _ACTIVE_STATUS
         payload = torch.load(extra_path, map_location="cpu", weights_only=False)
-        st = payload.get("attnres_2d_state") or payload
+        st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
+        if str(payload.get("mode", "")) == "std" or not st or "g_h_core_att" not in st:
+            self._loop2d_enabled = False
+            return
         num_passes = int(self.config.num_loop_passes)
         core = self.loop_core
         d = int(self.hidden_size)
@@ -382,7 +385,7 @@ def register_vllm_plugin() -> bool:
         half_d, blk_h = self._l2d_half_d, triton.next_power_of_2(self._l2d_half_d)
         h_carry = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device=positions.device)
         if num_tokens > 0:
-            _read_1vec_kernel[(2, num_tokens)](
+            _read_1vec_kernel[(num_tokens, 2)](
                 c0, c1, m0.block_table, m0.slot_mapping, positions, m0.seq_idx, m0.query_start, h_carry,
                 c0.stride(0), c0.stride(1), c0.stride(2), m0.block_table.stride(0), m0.block_table.shape[1],
                 c0.shape[2], h_carry.stride(0),
@@ -496,7 +499,7 @@ def register_vllm_plugin() -> bool:
             toff = torch.arange(num_tokens, device=positions.device)
             req_ends = qsl[m0.seq_idx.to(torch.int64).clamp(0, max(1, int(qsl.shape[0]) - 1) - 1) + 1].to(torch.int64)
             wmask = ((m0.slot_mapping >= 0) & (toff >= (req_ends - n_blk))).to(torch.int32)
-            _write_1vec_kernel[(2, num_tokens)](
+            _write_1vec_kernel[(num_tokens, 2)](
                 h_out, c0, c1, m0.slot_mapping, wmask, h_out.stride(0),
                 c0.stride(0), c0.stride(1), c0.stride(2), c0.shape[2],
                 HAS_WMASK=True, USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,

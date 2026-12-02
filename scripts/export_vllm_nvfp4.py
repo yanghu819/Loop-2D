@@ -251,7 +251,10 @@ def convert_hf_dir_to_nvfp4(base_nvfp4: Path, hf_dir: Path, out_dir: Path, devic
     save_file(tensors, str(out_dir / "model-00001-of-00001.safetensors"))
     extra_src = hf_dir / "attnres_2d_extra.pt"
     if extra_src.is_file():
-        shutil.copy2(extra_src, out_dir / "attnres_2d_extra.pt")
+        ex_payload = torch.load(extra_src, map_location="cpu", weights_only=False)
+        ex_st = ex_payload["attnres_2d_state"] if ("attnres_2d_state" in ex_payload) else ex_payload
+        if str(ex_payload.get("mode", "")) != "std" and bool(ex_st):
+            shutil.copy2(extra_src, out_dir / "attnres_2d_extra.pt")
     print(
         f"[export_nvfp4] Done in {time.time() - t0:.1f}s | updated={updated} tensors "
         f"({quantized_nvfp4} NVFP4 + {quantized_mxfp8} MXFP8 blocks, 0 unmapped keys) -> {out_dir}",

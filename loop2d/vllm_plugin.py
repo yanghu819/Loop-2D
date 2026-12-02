@@ -179,8 +179,8 @@ def register_vllm_plugin() -> bool:
         HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        qid = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        qid = tl.program_id(1).to(tl.int64)
         q_off = qid * D
         row_off = t * D
         cols = tl.arange(0, BLOCK_D)
@@ -260,8 +260,8 @@ def register_vllm_plugin() -> bool:
         HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        qid = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        qid = tl.program_id(1).to(tl.int64)
         q_off = qid * D
         row_off = t * D
         n_idx = tl.arange(0, BLOCK_N)
@@ -395,7 +395,7 @@ def register_vllm_plugin() -> bool:
             enable_fp_fusion=False,
             launch_pdl=True,
         )
-        grid = (num_q, num_tokens)
+        grid = (num_tokens, num_q)
         if num_tokens * num_q <= 256:
             _attn_res_2d_row_kernel[grid](*args, **meta, BLOCK_D=triton.next_power_of_2(d), num_warps=8)
         else:
@@ -420,8 +420,8 @@ def register_vllm_plugin() -> bool:
         BLOCK: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        s = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        s = tl.program_id(1).to(tl.int64)
         cols = tl.arange(0, BLOCK)
         mask = cols < D
         row = s * T + t
@@ -767,7 +767,7 @@ def register_vllm_plugin() -> bool:
             hidden = torch.bmm(pair, down.transpose(1, 2))
             gain_forget = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
         assert valid_or_pos is not None
-        _blend_ws_rms_norm_kernel[(num_streams, num_tokens)](
+        _blend_ws_rms_norm_kernel[(num_tokens, num_streams)](
             dest,
             message,
             gain_forget,
@@ -817,8 +817,8 @@ def register_vllm_plugin() -> bool:
         HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        k = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        k = tl.program_id(1).to(tl.int64)
         slot = tl.load(SlotPtr + t)
         pos = tl.load(PosPtr + t)
         req = tl.load(SeqIdxPtr + t)
@@ -876,8 +876,8 @@ def register_vllm_plugin() -> bool:
         HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        k = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        k = tl.program_id(1).to(tl.int64)
         slot = tl.load(SlotPtr + t)
         valid = slot >= 0
         if HAS_WMASK:
@@ -937,8 +937,8 @@ def register_vllm_plugin() -> bool:
         HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        p_i = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        p_i = tl.program_id(1).to(tl.int64)
         slot = tl.load(SlotPtr + t)
         valid = slot >= 0
         safe_slot = tl.maximum(slot, 0)
@@ -1049,8 +1049,12 @@ def register_vllm_plugin() -> bool:
     def _init_loop2d_buffers(self: Any, extra_path: Path) -> None:
         global _ACTIVE_STATUS
         payload = torch.load(extra_path, map_location="cpu", weights_only=False)
-        raw_st = payload.get("attnres_2d_state") or payload
+        raw_st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
         mode = str(payload.get("mode", "attnres_2d"))
+        if mode == "std" or not raw_st or "g_h_core_att" not in raw_st:
+            self._loop2d_enabled = False
+            self._loop2d_has_ws = False
+            return
         is_grid = mode == "attnres_2d_grid"
         num_passes = int(self.config.num_loop_passes)
         st = _adapt_extra_state_for_passes(raw_st, num_passes, is_grid=is_grid)
@@ -1092,11 +1096,16 @@ def register_vllm_plugin() -> bool:
                 return None
             return _reg_vec(name, val)
 
+        pre_att = st.get("g_h_pre_att")
+        pre_mlp = st.get("g_h_pre_mlp")
+        core_mlp = st.get("g_h_core_mlp")
+        post_att = st.get("g_h_post_att")
+        post_mlp = st.get("g_h_post_mlp")
         for i in range(1, core.start):
             nq = self.attn_res.attn_queries[i - 1].shape[0]
-            self._l2d_gh_attn[(i, 0)] = _reg_gate_or_none(f"_l2d_pre_att_{i}", st["g_h_pre_att"][i - 1].expand(nq))
+            self._l2d_gh_attn[(i, 0)] = _reg_gate_or_none(f"_l2d_pre_att_{i}", pre_att[i - 1].expand(nq)) if pre_att is not None else None
         for i in range(core.start):
-            self._l2d_gh_mlp[(i, 0)] = _reg_gate_or_none(f"_l2d_pre_mlp_{i}", st["g_h_pre_mlp"][i].expand(1))
+            self._l2d_gh_mlp[(i, 0)] = _reg_gate_or_none(f"_l2d_pre_mlp_{i}", pre_mlp[i].expand(1)) if pre_mlp is not None else None
 
         for loc_idx, i in enumerate(core):
             nq = self.attn_res.attn_queries[i - 1].shape[0]
@@ -1105,7 +1114,7 @@ def register_vllm_plugin() -> bool:
                 self._l2d_gh_msg0_tanh.append(_reg_gate_or_none(f"_l2d_msg0t_{loc_idx}", torch.tanh(st["g_h_msg0"][loc_idx].float()).view(4)))
             for p in range(num_passes):
                 self._l2d_gh_attn[(i, p)] = _reg_gate_or_none(f"_l2d_c_att_{loc_idx}_{p}", st["g_h_core_att"][loc_idx, p].expand(nq))
-                self._l2d_gh_mlp[(i, p)] = _reg_gate_or_none(f"_l2d_c_mlp_{loc_idx}_{p}", st["g_h_core_mlp"][loc_idx, p].expand(1))
+                self._l2d_gh_mlp[(i, p)] = _reg_gate_or_none(f"_l2d_c_mlp_{loc_idx}_{p}", core_mlp[loc_idx, p].expand(1)) if core_mlp is not None else None
                 if p > 0 and "g_h_msg_pool" in st:
                     self._l2d_gh_msg_pool[(loc_idx, p)] = _reg_gate_or_none(
                         f"_l2d_msgp_{loc_idx}_{p}", st["g_h_msg_pool"][loc_idx, p - 1].view(4)
@@ -1130,11 +1139,16 @@ def register_vllm_plugin() -> bool:
 
         for post_i, i in enumerate(range(core.stop, len(self.layers))):
             nq = self.attn_res.attn_queries[i - 1].shape[0]
-            self._l2d_gh_attn[(i, 0)] = _reg_gate_or_none(f"_l2d_post_att_{post_i}", st["g_h_post_att"][post_i].expand(nq))
-            self._l2d_gh_mlp[(i, 0)] = _reg_gate_or_none(f"_l2d_post_mlp_{post_i}", st["g_h_post_mlp"][post_i].expand(1))
+            self._l2d_gh_attn[(i, 0)] = _reg_gate_or_none(f"_l2d_post_att_{post_i}", post_att[post_i].expand(nq)) if post_att is not None else None
+            self._l2d_gh_mlp[(i, 0)] = _reg_gate_or_none(f"_l2d_post_mlp_{post_i}", post_mlp[post_i].expand(1)) if post_mlp is not None else None
 
-        self._l2d_gh_final = _reg_gate_or_none("_l2d_final", st["g_h_final"].expand(1))
-        self._l2d_lam = _reg_vec("_l2d_lam_sig", torch.sigmoid(st["theta_lambda"].float()))
+        self._l2d_gh_final = _reg_gate_or_none("_l2d_final", st["g_h_final"].expand(1)) if "g_h_final" in st else None
+        if "theta_lambda" in st and not bool(payload.get("fixed_lambda", False)):
+            lam_val = torch.sigmoid(st["theta_lambda"].float())
+        else:
+            base_lam = torch.linspace(0.25, 0.95, d, dtype=torch.float32)
+            lam_val = base_lam.unsqueeze(0).expand(num_passes, -1).contiguous() if is_grid else base_lam
+        self._l2d_lam = _reg_vec("_l2d_lam_sig", lam_val)
 
         # Verify unused conv_state padding channels on Prelude layers 0..5 (+0 B extra VRAM!)
         owner0 = self.layers[0].conv_state
@@ -1202,7 +1216,7 @@ def register_vllm_plugin() -> bool:
         m = conv_metadata(owner0)
         assert m is not None
         c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
-        _read_carry_fused_kernel[(num_vecs * 2, num_tokens)](
+        _read_carry_fused_kernel[(num_tokens, num_vecs * 2)](
             c0,
             c1,
             c2,
@@ -1248,7 +1262,7 @@ def register_vllm_plugin() -> bool:
         m = conv_metadata(owner0)
         assert m is not None
         c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
-        _write_carry_fused_kernel[(num_vecs * 2, num_tokens)](
+        _write_carry_fused_kernel[(num_tokens, num_vecs * 2)](
             state,
             c0,
             c1,
@@ -1294,7 +1308,7 @@ def register_vllm_plugin() -> bool:
         m = conv_metadata(owner0)
         assert m is not None
         c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
-        _update_and_write_decode_static_kernel[(1, num_tokens)](
+        _update_and_write_decode_static_kernel[(num_tokens, 1)](
             core_end_partial,
             prelude_partial,
             h_carry,
@@ -1724,7 +1738,7 @@ def register_vllm_plugin() -> bool:
                     assert m_dec is not None
                     c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
                     blk_h = triton.next_power_of_2(self._l2d_half_d)
-                    _update_and_write_decode_static_kernel[(int(prev_state.shape[0]), num_tokens)](
+                    _update_and_write_decode_static_kernel[(num_tokens, int(prev_state.shape[0]))](
                         grid_ends,
                         pre_p,
                         prev_state,
