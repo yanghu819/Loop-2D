@@ -234,12 +234,19 @@ def convert_hf_dir_to_nvfp4(base_nvfp4: Path, hf_dir: Path, out_dir: Path, devic
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for fn in os.listdir(base_nvfp4):
-        if fn.startswith(".") or fn == "model-00001-of-00001.safetensors":
+        if fn.startswith(".") or fn in ("model-00001-of-00001.safetensors", "mtp.safetensors", "READY"):
             continue
+        src_p = (base_nvfp4 / fn).resolve()
         dst = out_dir / fn
         if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        dst.symlink_to((base_nvfp4 / fn).resolve())
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        if src_p.is_dir():
+            shutil.copytree(src_p, dst)
+        else:
+            shutil.copy2(src_p, dst)
 
     save_file(tensors, str(out_dir / "model-00001-of-00001.safetensors"))
     extra_src = hf_dir / "attnres_2d_extra.pt"

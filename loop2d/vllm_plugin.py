@@ -149,7 +149,7 @@ def register_vllm_plugin() -> bool:
     _cand_ar = getattr(ink_loop, "attn_res", None)
     _orig_attn_res = (
         _cand_ar
-        if (_cand_ar is not None and len(inspect.signature(_cand_ar).parameters) == 7)
+        if (_cand_ar is not None and len(inspect.signature(_cand_ar).parameters) in (7, 8))
         else None
     )
 
