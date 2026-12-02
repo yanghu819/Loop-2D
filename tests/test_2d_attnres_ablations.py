@@ -207,15 +207,16 @@ def _run_moe_modes(device: torch.device) -> None:
         m.load_state_dict(std_m.state_dict(), strict=False)
         m.eval()
 
-        # 1. Step-0 exact 0.00e+00 bit-identity
+        # 1. Step-0 identity (exact 0.00e+00 on CPU; <= 2e-6 on CUDA due to MoE index_add_ atomicAdd ULP)
         k_test = 4
+        tol_0 = 0.0 if device.type == "cpu" else 2e-6
         with torch.no_grad():
             l0 = m.forward_multipass(ids, passes=k_test, backprop_last=1, doc_start_mask=doc)["logits"]
             d0 = float((l0 - ref_logits).abs().max().item())
             s0 = m.forward_exact_sequential(ids[:1])
             ds0 = float((s0 - ref_seq).abs().max().item())
-        assert d0 == 0.0, f"MoE {mode}: step-0 diff={d0}"
-        assert ds0 == 0.0, f"MoE {mode}: step-0 seq diff={ds0}"
+        assert d0 <= tol_0, f"MoE {mode}: step-0 diff={d0} (tol={tol_0})"
+        assert ds0 <= tol_0, f"MoE {mode}: step-0 seq diff={ds0} (tol={tol_0})"
 
         # 2. Gradient flow over 2 steps
         m.train()
@@ -370,9 +371,14 @@ def test_moe_modes() -> None:
 
 def main() -> None:
     torch.set_num_threads(min(4, torch.get_num_threads()))
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     test_grid_param_counts_and_vllm_adapt()
     test_lout_depth_sweep()
+    if dev.type == "cuda":
+        _run_moe_modes(torch.device("cpu"))
     _run_dense_modes(dev)
     _run_moe_modes(dev)
     print("ALL 2D-ATTNRES ABLATION & UPGRADE TESTS PASSED!")

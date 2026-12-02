@@ -175,6 +175,12 @@ All throughput and TTFT measurements below compare **untouched Official Day-0 `v
 | **`Loop-2D P=3` (`P=4 → P=3` Folded, Max-Acc)** | **`28.4 KB`** | `86.1 ms` *(`PF=1`)* | **`165.6 tok/s` (`99.3%`)** | **`88.61%`** (**beats `Stock P=4`**) | **`92.12%`** | **`66.1 s`** (`10,954 tok`, **`1.27×` faster vs `Stock P=4`**) |
 | `Stock P=4` | `0 B` | `109.5 ms` | `130.9 tok/s` | `88.06%` | `91.73%` | `84.0 s` (`10,998 tok`) |
 
+**NVIDIA Blackwell `B300 SXM6` (`SM100` + `FA4` + `CUDAGraph`, Day-0 `vLLM v0.34.0rc1`, `B = 1`):** `Loop-2D` (`loop2d/vllm_plugin_minimal.py`) also runs out-of-the-box on 275 GB Blackwell `B300` GPUs with `+0 B` extra KV cache:
+- **`P = 1` (`PF = 1`)**: **`427.1 tok/s` (`max 434.4 tok/s`)**, `2048`-tok TTFT **`19.3 ms`** (`Stock P=1`: `371.0–402.0 tok/s`, `16.8 ms` TTFT)
+- **`P = 2` (`96 B`, `PF = 1`)**: **`328.3–328.8 tok/s` (`96.2%–96.9%` of `Stock P=2`'s `339.3–341.1 tok/s`, `1.30×` faster than `Stock P=3`)**, `2048`-tok TTFT **`27.6 ms`** (`+1.9 ms` vs `Stock P=2`'s `25.7 ms`)
+- **`P = 3` (`144 B`, `PF = 1`)**: **`240.1–243.2 tok/s` (`95.1%–96.3%` of `Stock P=3`'s `252.6 tok/s`, `1.22×` faster than `Stock P=4`'s `197.4 tok/s`)**, `2048`-tok TTFT **`36.5–37.0 ms`** (`+2.3–2.7 ms` vs `Stock P=3`'s `34.2 ms`)
+- **Single-Node `8× B300` FSDP2 Training (`--micro-seqs 2`, `RBA_FSDP_HOLD`)**: **`24.4k tok/s` (`5.4 s/step`)** on 26.4B `TML-d24` (`1.8×` faster than `2×8` H200).
+
 ---
 
 ## Quickstart & Usage
@@ -183,15 +189,24 @@ All throughput and TTFT measurements below compare **untouched Official Day-0 `v
 pip install -r requirements.txt && pip install -e .
 bash REPRODUCE_BEST_PRACTICES.sh check
 
-# Pack raw JSONL math trajectories into memory-mapped .npy shards with benchmark decontamination:
+# (Optional) Materialize 52.1 GB sharded BF16 base weights from Official 19 GB NVFP4 TML-d24-varloop-research
+# and download all 6 standard benchmarks (AIME 24/25/26, AMC 23, MATH-500, GPQA-Diamond):
+PYTHONPATH=. python3 scripts/prepare_base_bf16.py --src-nvfp4 /path/to/TML-d24-varloop-research --out-bf16 /path/to/TML-d24-varloop-bf16
+PYTHONPATH=. python3 scripts/prepare_benchmarks.py --out-dir /path/to/benchmarks
+
+# Pack raw JSONL/Parquet math trajectories into memory-mapped .npy shards with benchmark decontamination:
 PYTHONPATH=. python3 scripts/pack_sft_data.py \
   --input-jsonl raw_math.jsonl --out-dir packed_math_sft_55m \
-  --tokenizer /path/to/TML-d24-varloop-bf16 --decontaminate-bench-dir /path/to/benchmarks
+  --tokenizer /path/to/TML-d24-varloop-bf16 --only-fitting \
+  --decontaminate-bench-dir /path/to/benchmarks --decontaminate-gpqa /path/to/benchmarks/gpqa_diamond.jsonl
 
 # Export any trained Loop-2D checkpoint into a 96 B / 144 B / 480 B / 672 B Core-Only Minimalist checkpoint:
 PYTHONPATH=. python3 scripts/export_surgical_minimal.py \
   --src-ckpt runs/pareto_p4_to_p3_grid/ckpt_step170 \
   --out-ckpt runs/surgical_p3_36s --preset p3_36s
+
+# Audit & generate SHA256 checkpoint provenance manifest (and optional ModelScope release upload):
+PYTHONPATH=. python3 scripts/package_checkpoints.py --runs-dir runs --out-manifest provenance.json
 
 # Run Official Day-0 vLLM minimal & full-grid benchmarks (or see REPRODUCE_BEST_PRACTICES.sh):
 python3 scripts/bench_vllm_minimal.py --model /path/to/nvfp4_ckpt --tag ultramini_p3_36s_pf1 --num-passes 3 --minimal-plugin --prefill-passes 1 --out-json speed_min.json

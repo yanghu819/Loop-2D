@@ -423,6 +423,7 @@ def main() -> None:
     p.add_argument("--freeze-base-steps", type=int, default=10)
     p.add_argument("--total-tokens", type=int, default=26_000_000)
     p.add_argument("--global-seqs-per-step", type=int, default=16)
+    p.add_argument("--micro-seqs", type=int, default=1, help="Sequences per microbatch per GPU (use 2 on >=240 GiB B300)")
     p.add_argument("--eval-every", type=int, default=30)
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--val-seqs", type=int, default=64)
@@ -454,8 +455,11 @@ def main() -> None:
     val_hard_ds = PackedSFTDataset(args.data_dir, args.val_hard_split) if args.val_hard_split else None
     toks_per_step = args.global_seqs_per_step * train_ds.seq_len
     total_steps = max(1, round(args.total_tokens / toks_per_step))
-    assert args.global_seqs_per_step % world == 0
-    grad_accum = args.global_seqs_per_step // world
+    micro_seqs = max(1, int(args.micro_seqs))
+    assert args.global_seqs_per_step % (world * micro_seqs) == 0, (
+        f"global_seqs_per_step ({args.global_seqs_per_step}) must be divisible by world*micro_seqs ({world}*{micro_seqs})"
+    )
+    grad_accum = args.global_seqs_per_step // (world * micro_seqs)
 
     max_loop_passes = args.loop_passes
     if args.freeze_backbone:
@@ -493,7 +497,9 @@ def main() -> None:
 
     rba_fsdp_hold = os.environ.get("RBA_FSDP_HOLD", "1").strip() != "0"
     gpu_mem_gib = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-    hold_core_full_step = bool(rba_fsdp_hold and world >= 16 and gpu_mem_gib >= 130.0)
+    hold_core_full_step = bool(
+        rba_fsdp_hold and ((world >= 16 and gpu_mem_gib >= 130.0) or (world >= 8 and gpu_mem_gib >= 220.0))
+    )
 
     for i in range(len(wrap.m.model.layers)):
         wrap.m.model.layers[i] = checkpoint_wrapper(wrap.m.model.layers[i])
@@ -747,8 +753,9 @@ def main() -> None:
 
         step_loss = 0.0
         for ga in range(grad_accum):
-            s_idx = (step * args.global_seqs_per_step + ga * world + rank) % train_ds.n_seqs
-            ids, lbl, doc = train_ds.get_batch([s_idx], device)
+            base_off = step * args.global_seqs_per_step + ga * (world * micro_seqs) + rank * micro_seqs
+            s_indices = [(base_off + m_i) % train_ds.n_seqs for m_i in range(micro_seqs)]
+            ids, lbl, doc = train_ds.get_batch(s_indices, device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 loss, _ = wrap(
                     ids, lbl, doc,

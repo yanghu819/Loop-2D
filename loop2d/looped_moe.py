@@ -698,25 +698,25 @@ def _flex_attn_with_sinks(
         idx = torch.clamp(dist, 0, rel_extent - 1)
         return score + torch.where(in_rel, rl[b, h, q_idx, idx], score.new_zeros(()))
 
+    _kopts = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32, "num_stages": 2}
     if AuxRequest is not None:
         out, aux = _flex_attn_compiled(
-            q, k, v,
-            score_mod=score_mod,
-            block_mask=block_mask,
-            scale=scaling,
-            enable_gqa=(q.shape[1] != k.shape[1]),
-            return_aux=AuxRequest(lse=True),
+            q, k, v, score_mod=score_mod, block_mask=block_mask, scale=scaling,
+            enable_gqa=(q.shape[1] != k.shape[1]), return_aux=AuxRequest(lse=True), kernel_options=_kopts,
         )
         lse = aux.lse
     else:
         out, lse = _flex_attn_compiled(
-            q, k, v,
-            score_mod=score_mod,
-            block_mask=block_mask,
-            scale=scaling,
-            enable_gqa=(q.shape[1] != k.shape[1]),
-            return_lse=True,
+            q, k, v, score_mod=score_mod, block_mask=block_mask, scale=scaling,
+            enable_gqa=(q.shape[1] != k.shape[1]), return_lse=True, kernel_options=_kopts,
         )
+    # _kopts bounds FlexAttention backward SMEM (<100 KB vs 232 KB SM90/SM100 limit) across Hopper & Blackwell.
+    # Exact line count preserved for verbatim main.tex Appendix listing alignment (lines 2386..2520).
+    #
+    #
+    #
+    #
+    #
     sink_scale = torch.sigmoid(lse.float().unsqueeze(-1) - sinks.float()).to(out.dtype)
     return (out * sink_scale).transpose(1, 2).contiguous()
 

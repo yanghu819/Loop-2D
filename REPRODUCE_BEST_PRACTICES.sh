@@ -48,6 +48,17 @@ run_stage() {
       run_cmd env OMP_NUM_THREADS=4 PYTHONPATH=. "$PY" examples/quickstart_2d_attnres.py
       ;;
 
+    prepare_bf16)
+      # 0b. Materialize sharded HF BF16 directory directly from Official 19 GB NVFP4 TML-d24-varloop-research.
+      run_cmd env PYTHONPATH=. "$PY" scripts/prepare_base_bf16.py \
+        --src-nvfp4 "$MODEL_NVFP4" --out-bf16 "$MODEL_BF16"
+      ;;
+
+    prepare_benchmarks)
+      # 0c. Download & verify standard evaluation benchmarks (AIME 24/25/26, AMC 23, MATH-500, GPQA-Diamond).
+      run_cmd env PYTHONPATH=. "$PY" scripts/prepare_benchmarks.py --out-dir "$BENCH_DIR"
+      ;;
+
     pack)
       # 1. Pack raw JSONL trajectories into {train,val}_{ids,labels,docstarts}.npy with benchmark decontamination.
       run_cmd env PYTHONPATH=. "$PY" scripts/pack_sft_data.py \
