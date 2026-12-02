@@ -479,8 +479,8 @@ if _HAS_TRITON:
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        qid = tl.program_id(0).to(tl.int64)
-        bt = tl.program_id(1).to(tl.int64)
+        bt = tl.program_id(0).to(tl.int64)
+        qid = tl.program_id(1).to(tl.int64)
         b = (bt // T).to(tl.int64)
         t = (bt % T).to(tl.int64)
         z64 = tl.zeros((), tl.int64)
@@ -629,7 +629,7 @@ def _attnres_2d_triton_fwd(
         blk_n = max(16, triton.next_power_of_2(N_STACK + 1))
         blk_d = max(64, triton.next_power_of_2(D))
         log_nv = math.log(N_STACK + 1) if center_ref else 0.0
-        _attnres_2d_fwd_kernel[(Q, B * T)](
+        _attnres_2d_fwd_kernel[(B * T, Q)](
             bsc, pc, hc, gc, qc, out,
             T,
             st_bs_b, st_bs_t, st_bs_s,

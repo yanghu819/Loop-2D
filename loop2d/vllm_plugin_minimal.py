@@ -91,8 +91,8 @@ def register_vllm_plugin() -> bool:
         BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
-        qid = tl.program_id(0).to(tl.int64)
-        t = tl.program_id(1).to(tl.int64)
+        t = tl.program_id(0).to(tl.int64)
+        qid = tl.program_id(1).to(tl.int64)
         q_off = qid * D
         row_off = t * D
         cols = tl.arange(0, BLOCK_D)
@@ -163,7 +163,7 @@ def register_vllm_plugin() -> bool:
         num_q = queries.shape[0]
         apply_norm = norm_weight is not None
         out = torch.empty((num_q, num_tokens, d), dtype=(last.dtype if apply_norm else torch.float32), device=last.device)
-        _attn_res_2d_row_kernel[(num_q, num_tokens)](
+        _attn_res_2d_row_kernel[(num_tokens, num_q)](
             stack, last, addend,
             h_carry if has_carry else last,
             gamma_h if has_carry else queries[:, 0],
