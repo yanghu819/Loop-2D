@@ -156,7 +156,7 @@ def main() -> None:
     my_tasks = tasks[args.rank :: args.world]
     gpu_mem_gib = torch.cuda.get_device_properties(device).total_memory / (1024**3)
     if gpu_mem_gib >= 220.0 and os.environ.get("RBA_B300_AUTO_BATCH", "1") == "1":
-        eff_batch = min(max(args.batch, len(my_tasks)), 136)
+        eff_batch = min(max(args.batch, 48), 56)
     else:
         eff_batch = min(args.batch, 48)
     partial_f = args.out_dir / f"rank{args.rank}.partial.json"

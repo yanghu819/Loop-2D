@@ -3,6 +3,7 @@
 # Usage: bash scripts/run_pod_eval_moe.sh <ckpt> <bench_dir> <out_dir> <mode> <loop_passes> <benchmarks> <samples> [extra eval_looped_moe args...]
 set -euo pipefail
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 PY="${PYTHON_BIN:-python3}"
 
 CKPT="$1"
@@ -13,6 +14,11 @@ LPASSES="$5"
 BENCHES="$6"
 SAMPLES="$7"
 shift 7
+
+if [ -s "$OUT_DIR/summary.json" ]; then
+  echo "[run_pod_eval_moe] SKIP $OUT_DIR (summary.json already complete)"
+  exit 0
+fi
 
 mkdir -p "$OUT_DIR"
 NGPUS="${NUM_GPUS:-8}"
