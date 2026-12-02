@@ -196,10 +196,9 @@ def main() -> None:
         tok = os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
         if not tok and args.ms_token_file is not None and args.ms_token_file.is_file():
             tok = args.ms_token_file.read_text().strip()
-        if not tok:
-            raise ValueError("Provide MODELSCOPE_API_TOKEN or --ms-token-file for ModelScope upload")
         api = HubApi()
-        api.login(tok)
+        if tok:
+            api.login(tok)
         api.upload_folder(
             repo_id=args.upload_modelscope,
             folder_path=str(args.stage_dir),
