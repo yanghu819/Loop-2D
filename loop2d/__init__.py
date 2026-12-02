@@ -18,14 +18,11 @@ from loop2d.pool import (
     attnres_2d_pool,
     attnres_2d_simple_pool,
     docstarts_to_position_ids,
-    exact_parallel_vector_scan,
     rmsnorm_unweighted,
     sample_next_token,
     shift_carry,
     shift_state_pair,
     update_contractive_carry,
-    update_lerp_carry_parallel,
-    update_lerp_carry_step,
 )
 
 __all__ = [
@@ -37,7 +34,6 @@ __all__ = [
     "attnres_2d_pool",
     "attnres_2d_simple_pool",
     "docstarts_to_position_ids",
-    "exact_parallel_vector_scan",
     "generate_batch_looped_moe",
     "generate_stream_looped_moe",
     "rmsnorm_unweighted",
@@ -45,6 +41,4 @@ __all__ = [
     "shift_carry",
     "shift_state_pair",
     "update_contractive_carry",
-    "update_lerp_carry_parallel",
-    "update_lerp_carry_step",
 ]

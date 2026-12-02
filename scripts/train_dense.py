@@ -250,7 +250,6 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for logs & checkpoints")
     p.add_argument("--mode", choices=list(AttnRes2DDense.VALID_MODES), default="attnres_2d")
     p.add_argument("--l-out", type=int, default=None, help="Write boundary layer (default: 3L/4)")
-    p.add_argument("--vec-heads", type=int, default=16, help="Number of heads for 1-gate convex Lerp write")
     p.add_argument("--attn-impl", choices=["flash_attention_2", "sdpa"], default="flash_attention_2")
     p.add_argument("--passes", type=int, default=4, help="Jacobi passes K (default: 4)")
     p.add_argument("--stochastic-passes", type=str, default="", help="Optional comma-separated pass counts, e.g. '3,4'")
@@ -300,7 +299,7 @@ def main() -> None:
 
     base = AutoModelForCausalLM.from_pretrained(load_path, torch_dtype=torch.float32, attn_implementation=args.attn_impl).to(device)
     raw_model = AttnRes2DDense(
-        base, mode=args.mode, l_out=args.l_out, vec_heads=args.vec_heads, grad_checkpoint=True,
+        base, mode=args.mode, l_out=args.l_out, grad_checkpoint=True,
     ).to(device)
     if resuming:
         raw_model.load_extra(resume_ckpt, map_location="cpu")

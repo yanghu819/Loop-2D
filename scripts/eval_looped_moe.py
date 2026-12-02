@@ -86,6 +86,7 @@ def main() -> None:
     p.add_argument("--gpqa-path", type=Path, default=None, help="Path to gpqa_diamond train.jsonl (required for gpqa_diamond)")
     p.add_argument("--mode", choices=list(AttnRes2DLoopedMoE.VALID_MODES), default="attnres_2d")
     p.add_argument("--loop-passes", type=int, default=1)
+    p.add_argument("--prefill-passes", type=int, default=4, help="Prompt prefill Jacobi passes (set 1 or 2 for fast TTFT)")
     p.add_argument("--benchmarks", default="aime24,aime25,aime26,amc23")
     p.add_argument("--samples-per-prob", type=int, default=8)
     p.add_argument("--batch", type=int, default=16)
@@ -95,6 +96,10 @@ def main() -> None:
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--reasoning-effort", default="high")
     p.add_argument("--carry-cut", action="store_true", help="Zero out horizontal carry H_t <- 0 on the same weights")
+    p.add_argument("--core-only-jacobi", action="store_true", default=None, help="Run Prelude ONCE outside K-pass Jacobi prefill")
+    p.add_argument("--fixed-lambda", action="store_true", default=None, help="Use 0-param fixed multiscale lambda")
+    p.add_argument("--core-att-only", action="store_true", default=None, help="Keep only g_h_core_att read gates")
+    p.add_argument("--keep-ws", action="store_true", default=None, help="Keep Pass-0 ws_state in attnres_2d_minimal")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--rank", type=int, default=int(os.environ.get("RANK", 0)))
     p.add_argument("--world", type=int, default=int(os.environ.get("WORLD_SIZE", 1)))
@@ -118,8 +123,14 @@ def main() -> None:
     model = AttnRes2DLoopedMoE.from_bf16_dir(
         args.ckpt, mode=args.mode, loop_num_passes=args.loop_passes, extra_path=args.extra,
         grad_checkpoint=False, attn_backend="flex", dtype=torch.bfloat16, device=device,
+        core_only_jacobi=args.core_only_jacobi, fixed_lambda=args.fixed_lambda,
+        core_att_only=args.core_att_only, keep_ws=args.keep_ws,
     ).eval()
-    print(f"[eval_looped_moe] rank={args.rank}/{args.world} mode={args.mode} P={args.loop_passes} cut={args.carry_cut} loaded in {time.perf_counter()-t_load:.1f}s", flush=True)
+    print(
+        f"[eval_looped_moe] rank={args.rank}/{args.world} mode={args.mode} P={args.loop_passes} "
+        f"prefill_K={args.prefill_passes} core_only={model.core_only_jacobi} cut={args.carry_cut} loaded in {time.perf_counter()-t_load:.1f}s",
+        flush=True,
+    )
 
     benches = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
     tasks = []
@@ -162,7 +173,8 @@ def main() -> None:
         gens, fins = generate_batch_looped_moe(
             model, [c["prompt_toks"] for c in chunk], eos_ids,
             max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-            top_k=args.top_k, top_p=args.top_p, carry_cut=args.carry_cut, device=device,
+            top_k=args.top_k, top_p=args.top_p, carry_cut=args.carry_cut,
+            prefill_passes=args.prefill_passes, device=device,
         )
         for item, g_ids, fin in zip(chunk, gens, fins):
             raw_txt = tok.decode(g_ids, skip_special_tokens=False)

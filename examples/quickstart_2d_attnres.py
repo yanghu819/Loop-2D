@@ -138,17 +138,20 @@ def demo_looped_moe() -> None:
     print(f"  Exact K=T parallel vs 1-tok sequential max diff = {diff:.2e}")
     assert diff < 1e-4
 
-    # Report exact 26.4B production parameter count
-    cfg_26b_p1 = Inkling2Config(loop_num_passes=1)
-    cfg_26b_p2 = Inkling2Config(loop_num_passes=2)
+    # Report exact 26.4B production parameter counts across Max-Accuracy & 96-480B Minimalist family
     with torch.device("meta"):
-        m_p1 = AttnRes2DLoopedMoE(cfg_26b_p1, mode="attnres_2d", attn_backend="eager")
-        m_p2 = AttnRes2DLoopedMoE(cfg_26b_p2, mode="attnres_2d", attn_backend="eager")
+        m_p1 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=1), mode="attnres_2d", attn_backend="eager")
+        m_p2 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d", attn_backend="eager")
+        m_p2_min = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d_minimal", core_att_only=True, attn_backend="eager")
+        m_p3_min = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=3), mode="attnres_2d_minimal", core_att_only=True, attn_backend="eager")
     p1_n, p2_n = m_p1.count_added_params(), m_p2.count_added_params()
-    print(f"  Production 26.4B MoE exact added scalars: P=1 -> {p1_n:,} ({p1_n*4/1000:.1f} KB fp32) | P=2 -> {p2_n:,} ({p2_n*4/1000:.1f} KB fp32)")
+    p2_min_n, p3_min_n = m_p2_min.count_added_params(), m_p3_min.count_added_params()
+    print(f"  Production 26.4B MoE full 2D-AttnRes: P=1 -> {p1_n:,} ({p1_n*4/1000:.1f} KB) | P=2 -> {p2_n:,} ({p2_n*4/1000:.1f} KB)")
+    print(f"  Production 26.4B MoE Ultra-Minimal (0-param lambda): P=2 -> {p2_min_n} ({p2_min_n*4} B) | P=3 -> {p3_min_n} ({p3_min_n*4} B)")
 
 
 if __name__ == "__main__":
+    torch.set_num_threads(min(4, torch.get_num_threads()))
     demo_dense_qwen3()
     demo_looped_moe()
     print("ALL QUICKSTART CHECKS PASSED!")

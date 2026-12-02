@@ -1,0 +1,233 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=0.82in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!70!black,urlcolor=blue!70!black,citecolor=blue!70!black]{hyperref}
+
+\definecolor{codebg}{HTML}{F8FAFC}
+\definecolor{codeframe}{HTML}{CBD5E1}
+\definecolor{codekw}{HTML}{1E40AF}
+\definecolor{codecmt}{HTML}{64748B}
+\definecolor{codestr}{HTML}{0D9488}
+\definecolor{codenum}{HTML}{94A3B8}
+\definecolor{accent}{HTML}{1D4ED8}
+
+\lstdefinestyle{loopstyle}{
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecmt}\itshape,
+  stringstyle=\color{codestr},
+  numbers=left,
+  numberstyle=\tiny\color{codenum},
+  numbersep=6pt,
+  xleftmargin=1.4em,
+  xrightmargin=0.3em,
+  breaklines=true,
+  breakatwhitespace=false,
+  postbreak=\mbox{\textcolor{codecmt}{$\hookrightarrow$}\space},
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  upquote=true,
+  aboveskip=0.55em,
+  belowskip=0.55em
+}
+
+\setlength{\parskip}{0.42em}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{2em}
+
+\title{\textbf{Loop-2D Technical Blog, Best Practices \& Complete Core Source}\\[0.35em]
+\large Folding Vertical Depth Loops into 96--480 Byte Zero-KV Cross-Token Recurrence\\
+on 26.4B Looped MoE and Official Day-0 \texttt{vLLM}}
+\author{Loop-2D Research \& Systems Engineering Bundle \quad(\texttt{v0.4.3} Standalone Reproducible Edition)}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Standard Looped Transformers buy reasoning accuracy by repeating their middle Core $P$ times vertically \emph{inside} each token---multiplying KV cache memory, slashing decode throughput (\texttt{tok/s}), and discarding that deep intermediate reasoning state the moment a token is emitted. \textbf{Loop-2D} replaces throwaway vertical repetition with two equations across Core layers $[L/4, 3L/4]$: (1) feeding token $t{-}1$'s deep hidden carry $H_{t-1}$ directly into token $t$'s existing RMSNorm-key Attention Residual softmax pool via zero-initialized scalar gates, and (2) writing $H_t$ strictly at $L_{\text{out}} = \lfloor 3L/4 \rfloor$ through a 1-line multi-timescale contractive gate $\lambda \in (0,1)^D$ (frozen to a \textbf{0-parameter} analytic buffer $\mathrm{linspace}(0.25, 0.95, D)$ with $<0.14\text{ mnat}$ delta). Paired with \textbf{Core-Only Half-Model Jacobi} ($50\%$ of layers on passes $1\dots K{-}1$, $+36\%$ faster training), \textbf{Progressive 2D Cascade} distillation, and zero-KV Hopper SM90 \texttt{vLLM} plugins (\texttt{vllm\_plugin.py} and 512-line \texttt{vllm\_plugin\_minimal.py}), Loop-2D uses \textbf{100\% standard \texttt{AdamW}}, \textbf{+0 B extra KV cache}, and scales down to \textbf{96--480 bytes} of added parameters. Evaluated strictly apple-to-apple against untouched \texttt{Stock} on 26.4B \texttt{TML-d24-varloop} and Official Day-0 \texttt{vLLM} (\texttt{NVFP4 + MXFP8 + CUDAGraph}, $B=1$): \textbf{Loop-2D $P=1$} reaches \textbf{83.89\%} AIME with just \textbf{480 B} scalars (\textbf{+17.08\%} over \texttt{Stock} $P=1$, \textbf{82.08\%} AIME 26 $>$ \texttt{Stock} $P=3$, \textbf{323.4 tok/s}, and \textbf{36.9 s/problem} = $1.22\times$ faster solve time); \textbf{Loop-2D $P=2$} reaches \textbf{87.36\%} AIME (\textbf{86.25\%} AIME 25 $>$ \texttt{Stock} $P=4$) and \textbf{100.00\%} AMC 23 at $1.30\times$ faster TPS than \texttt{Stock} $P=3$, while Zero-\texttt{ws} $P=2$ reaches \textbf{86.39\%} AIME ($>$ \texttt{Stock} $P=3$) at \textbf{226.5 tok/s} (\textbf{98.2\%} of untouched \texttt{Stock} $P=2$, $1.36\times$ faster than \texttt{Stock} $P=3$); and \textbf{Loop-2D $P=3$} seals \textbf{88.61\%} AIME / \textbf{100.00\%} AMC 23 at \textbf{165.6 tok/s} (\textbf{99.3\%} of untouched \texttt{Stock} $P=3$, surpassing \texttt{Stock} $P=4$ at $1.27\times$ faster TPS; \textbf{87.92\%} AIME with \textbf{672 B} and \textbf{87.50\%} with \textbf{144 B} at \texttt{PF=1}, matching \texttt{Stock} $P=3$ TTFT within $3.8\text{ ms}$). All sanitized core source files and runnable reproduction scripts are bundled directly inside this Overleaf project and rendered verbatim in the Appendix.
+\end{abstract}
+
+\begin{figure}[h!]
+  \centering
+  \includegraphics[width=\textwidth]{assets/fig0_hero_accuracy_vs_tps.png}
+  \caption{\textbf{Hero Pareto Frontier on Official Day-0 \texttt{vLLM} ($B=1$, 140 GiB Hopper SM90, +0 B Extra KV Cache, Strictly Same-Kernel Untouched \texttt{Stock} Baselines).} \textbf{(A)} Competition Math Accuracy (AIME 24/25/26 mean across $90 \times 8 = 720$ full 32k rollouts) vs.\ single-stream decode throughput (\texttt{tok/s}). \textbf{(B)} Accuracy vs.\ end-to-end wall-clock solve time per AIME problem ($\text{mean tokens} / \text{TPS}$, inverted x-axis so up-and-right is strictly better).}
+  \label{fig:hero}
+\end{figure}
+
+\section{First-Principles Intuition \& Occam's Razor Simplification}
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{The Waste Inside 1D Vertical Loops (\texttt{TML-d24-varloop}):} Repeating Core layers $6\dots 17$ for $P \in \{2,3,4\}$ passes vertically allocates $P$ Core KV caches, cuts $B=1$ throughput from $368.1 \to 130.9\text{ tok/s}$, and discards all deep intermediate state after emitting token $t$. Token $t{+}1$ restarts from shallow embeddings, bloating CoT length ($16{,}565$ tokens/problem at \texttt{Stock} $P=1$).
+  \item \textbf{What Original Temporal Residuals (TR, Cai et al., 2026) Left on the Table:} Original TR carries a constant-size vector across tokens ($+0\text{ B}$ KV) but introduces separate dual \texttt{a/b} streams across all $2L$ sublayers, writes at the final vocabulary layer $L_{\text{out}} = L$ ($100\%$ Jacobi layer cost and readout interference), and uses uncontracted $\lambda = 1$.
+  \item \textbf{Loop-2D \& the 96--480 Byte Core-Only Minimalist Reduction:} We drop token $t{-}1$'s $3L/4$ Core state $H_{t-1}$ \emph{directly into the backbone's existing RMSNorm-key Attention Residual softmax pool} behind zero-initialized scalar gates $g_h$. Across a 28-arm ($769{,}700$-token/arm) surgical knock-out, we proved that Prelude $[0, L/4)$ gates, Postlude $[3L/4, L)$ gates, trainable $\theta_\lambda$, and auxiliary cosine losses are all dispensable---leaving \textbf{only Core $[L/4, 3L/4)$ scalar read gates + a 0-parameter analytic $\lambda = \mathrm{linspace}(0.25, 0.95, D)$ buffer}.
+\end{enumerate}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig1_2d_attnres_architecture.png}
+  \caption{\textbf{Architectural Comparison.} \textbf{(A)} 1D Vertical Loop multiplies KV cache and resets deep state every token. \textbf{(B)} Original TR uses dual \texttt{a/b} streams and writes from layer $L$ ($100\%$ Jacobi layer cost, $\lambda=1$). \textbf{(C)} \textbf{Loop-2D} unifies vertical routing and horizontal recurrence inside Core $[L/4, 3L/4]$ ($50\%$-layer Half-Model Jacobi) with a 1-line contractive gate $\lambda$ strictly at $3L/4$.}
+  \label{fig:arch}
+\end{figure}
+
+\section{The Unified Loop-2D Formulation (Two Equations, Zero Matrices)}
+
+Every model in \texttt{loop2d/pool.py} is governed by two exact equations:
+
+\paragraph{1. Unified 2D-AttnRes Pool Read (Core sublayers $\ell \in [L/4, 3L/4)$):}
+\begin{equation}
+  z_i = q_\ell^\top \widehat{v}_i(t), \quad
+  z_H = q_\ell^\top \widehat{H}_{t-1}, \quad
+  \text{ref}_v = \log\!\Big(\sum_{i=1}^S e^{z_i}\Big) - \log S, \quad
+  r_H = \exp\!\big(\mathrm{clip}(z_H - \text{ref}_v, -15, 15)\big)
+\end{equation}
+\begin{equation}
+  \mathrm{AttnRes}_{2\text{D}}(t) = \frac{1}{1 + |g_{h,\ell}|\, r_H}\, v_{\text{1D}}(t) \;+\; \frac{g_{h,\ell}\, r_H}{1 + |g_{h,\ell}|\, r_H}\, \widehat{H}_{t-1}
+\end{equation}
+Initializing $g_{h,\ell} = 0$ guarantees \textbf{exact \texttt{0.00e+00} step-0 bit-identity} with $O(1)$ step-0 gradient ($\partial \mathrm{AttnRes}_{2\text{D}} / \partial g_{h,\ell}\big|_{g_h=0} = r_H \widehat{H}_{t-1}$), while mean-centering ($\text{ref}_v = \mathrm{LSE}_v - \log S$) prevents deep vertical block counts $S$ from starving horizontal gradients.
+
+\paragraph{2. One-Line Contractive Write Strictly at $L_{\text{out}} = \lfloor 3L/4 \rfloor$:}
+\begin{equation}
+  H_t = \mathrm{RMSNorm}\!\Big(\lambda \odot H_{t-1} + \mathrm{RMSNorm}\big(u_{3L/4}(t)\big)\Big), \qquad \lambda = \mathrm{linspace}(0.25, 0.95, D) \;\text{or}\; \sigma(\theta_\lambda)
+\end{equation}
+where $u_{3L/4}(t) = h_{\text{core\_end}}(t) - h_{\text{prelude\_end}}(t)$ is the pure Core reasoning delta. With Prelude $[0, L/4)$ and Postlude $[3L/4, L)$ gates locked to zero (\texttt{--lock-prelude-gates --lock-postlude-gates}), Prelude executes \textbf{once} before the Jacobi loop, passes $1\dots K{-}1$ execute \textbf{only the middle 50\% Core layers} (\textbf{-34 GiB} VRAM, \textbf{+36\%} training throughput: $13.4\text{k}$ vs.\ $9.8\text{k tok/s}$), and Postlude + 200k LM head execute \textbf{once} after pass $K$ with \textbf{zero approximation error}.
+
+\section{Forensic-Verified Experimental Results (Fair Untouched \texttt{Stock} Baselines)}
+
+All competition math points are sealed across $8$ samples/problem ($720$ AIME 24/25/26 + $320$ AMC 23 = $1{,}040$ rollouts at $32{,}768$ max tokens, $T=1.0, p=0.95$), with \textbf{0/30} prompt overlap on every AIME split and \textbf{0/198} on GPQA-Diamond.
+
+\begin{table}[h!]
+  \centering
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lcccccccccc}
+    \toprule
+    \textbf{Configuration (26.4B \texttt{TML-d24})} & \textbf{+Params} & \textbf{2k TTFT} & \textbf{AIME24} & \textbf{AIME25} & \textbf{AIME26} & \textbf{AIME Avg} & \textbf{AMC23} & \textbf{Pooled} & \textbf{vLLM TPS} & \textbf{Solve} \\
+    \midrule
+    \texttt{Stock P=1} & 0\,B & 42.1\,ms & 73.75 & 62.08 & 64.58 & 66.81\% & 93.44 & 75.00\% & 368.1 & 45.0\,s \\
+    \texttt{Matched Std SFT (P=1, 26M)} & 0\,B & 42.1\,ms & 75.83 & 63.75 & 68.75 & 69.44\% & 95.94 & 77.60\% & 368.1 & 40.2\,s \\
+    \textbf{\texttt{Loop-2D P=1} (26M SFT)} & 9.8\,KB & 79.5\,ms & 84.58 & 76.67 & 73.75 & \textbf{78.33\%} & 98.44 & 84.52\% & 321.8 & 41.6\,s \\
+    \textbf{\texttt{Loop-2D P=1} (2D $P{=}3 \to P{=}1$)} & 9.8\,KB & 79.5\,ms & \textbf{88.75} & \textbf{82.92} & \textbf{79.58} & \textbf{83.75\%} & \textbf{98.75} & \textbf{88.37\%} & 321.8 & 38.6\,s \\
+    \textbf{\texttt{Loop-2D P=1} (\texttt{120s} $K{=}10$ Champion)} & \textbf{480\,B} & \textbf{79.5\,ms} & \textbf{87.92} & \textbf{81.67} & \textbf{82.08} & \textbf{83.89\%} & \textbf{98.12} & \textbf{88.27\%} & \textbf{323.4} & \textbf{36.9\,s} \\
+    \midrule
+    \texttt{Stock P=2} & 0\,B & 60.9\,ms & 90.83 & 81.67 & 80.83 & 84.44\% & 99.38 & 89.04\% & 230.6 & 52.2\,s \\
+    \textbf{\texttt{Loop-2D P=2} (\texttt{24s} $1{\times}D$, \texttt{PF=1})} & \textbf{96\,B} & \textbf{64.1\,ms} & \textbf{89.58} & \textbf{82.92} & \textbf{82.08} & \textbf{84.86\%} & \textbf{99.38} & \textbf{89.33\%} & \textbf{226.5} & \textbf{51.6\,s} \\
+    \textbf{\texttt{Loop-2D P=2} (Zero-\texttt{ws} Speed Grid)} & 18.9\,KB & 64.1\,ms & \textbf{92.50} & \textbf{84.17} & \textbf{82.50} & \textbf{86.39\%} & \textbf{98.75} & \textbf{90.19\%} & \textbf{226.5} & \textbf{51.0\,s} \\
+    \textbf{\texttt{Loop-2D P=2} (2D Cascade Max-Acc)} & \textbf{10.1\,KB} & 98.4\,ms & \textbf{90.83} & \textbf{86.25} & \textbf{85.00} & \textbf{87.36\%} & \textbf{100.00} & \textbf{91.25\%} & \textbf{216.5} & \textbf{52.7\,s} \\
+    \midrule
+    \texttt{Stock P=3} & 0\,B & 82.3\,ms & 92.92 & 83.75 & 81.25 & 85.97\% & 100.00 & 90.29\% & 166.8 & 67.7\,s \\
+    \textbf{\texttt{Loop-2D P=3} (\texttt{36s} $1{\times}D$, \texttt{PF=1}, 0-retrain)} & \textbf{144\,B} & \textbf{86.1\,ms} & \textbf{92.50} & \textbf{85.42} & \textbf{84.17} & \textbf{87.36\%} & \textbf{100.00} & \textbf{91.25\%} & \textbf{165.6} & \textbf{66.5\,s} \\
+    \textbf{\texttt{Loop-2D P=3} (\texttt{36s} $1{\times}D$, \texttt{PF=1} Tuned)} & \textbf{144\,B} & \textbf{86.1\,ms} & \textbf{91.25} & \textbf{85.42} & \textbf{85.83} & \textbf{87.50\%} & \textbf{100.00} & \textbf{91.35\%} & \textbf{165.6} & \textbf{66.2\,s} \\
+    \textbf{\texttt{Loop-2D P=3} (\texttt{168s} Core-Only, \texttt{PF=1})} & \textbf{672\,B} & \textbf{86.1\,ms} & \textbf{92.92} & \textbf{86.67} & \textbf{84.17} & \textbf{87.92\%} & \textbf{99.38} & \textbf{91.45\%} & \textbf{165.6} & \textbf{66.4\,s} \\
+    \textbf{\texttt{Loop-2D P=3} ($P{=}4 \to P{=}3$ Max-Acc)} & \textbf{28.4\,KB} & 86.1\,ms & \textbf{92.92} & \textbf{87.08} & \textbf{85.83} & \textbf{88.61\%} & \textbf{100.00} & \textbf{92.12\%} & \textbf{165.6} & \textbf{66.1\,s} \\
+    \midrule
+    \texttt{Stock P=4} & 0\,B & 109.5\,ms & 93.33 & 85.83 & 85.00 & 88.06\% & 100.00 & 91.73\% & 130.9 & 84.0\,s \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \caption{\textbf{Verified 26.4B Looped MoE Competition Math, Prefill TTFT \& Fair Same-Kernel Official Day-0 \texttt{vLLM} ($B=1$) Results.} Loop-2D retains $87.9\%\text{--}99.3\%$ of untouched \texttt{Stock} TPS at equal $P$ while strictly dominating \texttt{Stock} across accuracy-per-TPS and solve latency.}
+  \label{tab:main}
+\end{table}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig2_moe_pareto_and_ood.png}
+  \caption{\textbf{Controlled Plain-SFT Attribution \& Zero-Shot PhD Science Transfer.} Trained strictly on math trajectories with zero science data, \texttt{P=1 + 2D-AttnRes} improves zero-shot GPQA-Diamond by \textbf{+14.14\%} over \texttt{Stock P=1} and \textbf{+9.60\%} over \texttt{Matched Std SFT} while generating $1{,}558$ fewer CoT tokens.}
+  \label{fig:ood}
+\end{figure}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig3_causal_wire_cut.png}
+  \caption{\textbf{Causal Wire-Cut Proof (\texttt{--carry-cut}: $H_{t-1} \leftarrow 0$ on Identical Weights).} Severing the $9.8\text{ KB}$ cross-token wire collapses AIME accuracy by $-12.50\%$ and reverts GPQA-Diamond ($66.92\% \to 52.65\%$, $z=-7.96$) identically to \texttt{Stock P=1} ($52.78\%$), bloating CoT length by $+3{,}279$ tokens.}
+  \label{fig:wirecut}
+\end{figure}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig4_dense_4b_scaling.png}
+  \caption{\textbf{Generalization to Non-Looped Dense Transformers (\texttt{Qwen3-4B-Base}, 0.50B Tokens).} Adding $0.0047\%$ parameters ($+0\text{ B}$ KV, standard \texttt{AdamW}) achieves $-8.10\text{ mnat}$ validation NLL gain over Standard SFT---\textbf{$1.65\times$ Original TR's $-4.91\text{ mnat}$}---with dead-flat $K{=}4 \to K{=}8$ fixed-point stability ($+0.076\text{ mnat}$).}
+  \label{fig:dense}
+\end{figure}
+
+\section{Engineering Best Practices: Four Sealed Laws}
+
+\subsection{Law 1: Zero-Parameter Fixed Analytic $\lambda$ Cuts 94--97\% of Added Parameters}
+Input-dependent linear write gates ($\sigma(W_g u_t + b_g)$) add $O(D^2)$ parameters and decode kernel overhead while weakening fixed-radius contraction. Across our 28-arm surgical knock-out ($769{,}700$ held-out tokens/arm), freezing $\lambda$ directly to the 0-parameter buffer $\mathrm{linspace}(0.25, 0.95, D)$ (\texttt{--fixed-lambda}) changes held-out NLL by $-0.003\text{ mnat}$ at $P=1$ (\texttt{120s}) and $-0.056\text{ mnat}$ at $P=3$ (\texttt{36s}).
+
+\subsection{Law 2: Core-Only $[L/4, 3L/4]$ Gates \& Single-Pass Prefill (\texttt{PF = 1}) Parity}
+\begin{itemize}[leftmargin=1.6em]
+  \item \textbf{Zero-\texttt{ws} $1{\times}D$ Models ($P=2$ \texttt{24s}/Grid, $P=3$ \texttt{36s}/Grid) Run at \texttt{PF = 1} with 0.00\% Loss:} Single-pass prefill (\texttt{PF = 1}) achieves \textbf{identical AIME accuracy} to \texttt{PF = 2} ($84.86\%$ vs.\ $84.86\%$ at $P=2$; $87.50\%$ vs.\ $87.50\%$ at $P=3$), matching untouched \texttt{Stock} single-pass TTFT within $3.2\text{--}3.8\text{ ms}$ ($64.1\text{ ms}$ vs.\ $60.9\text{ ms}$ at $P=2$; $86.1\text{ ms}$ vs.\ $82.3\text{ ms}$ at $P=3$) and retaining \textbf{98.2\%--99.3\%} of untouched \texttt{Stock} decode TPS.
+  \item \textbf{Pass-0 \texttt{ws\_state} Models ($P=1$ \texttt{120s} = 480 B) Use \texttt{PF = 2}:} Reusing the 12 Core \texttt{MessageGate}s (\texttt{g\_h\_msg0} + \texttt{g\_h\_msg0\_pool}) adds $+1.0\text{--}1.5\%$ AIME, and one extra Core-only prefill pass (\texttt{PF = 2}, $79.5\text{ ms}$ TTFT) warms prompt \texttt{ws\_state} cleanly ($83.89\%$ AIME at $K=10$, $36.9\text{ s/prob}$).
+\end{itemize}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig5_mechanistic_anatomy.png}
+  \caption{\textbf{Mechanistic X-Ray of Trained Weights.} \textbf{(A)} $|g_h|$ concentrates inside Core reasoning layers (\texttt{L6--L12}) and vanishes in Prelude/Postlude, motivating Core-Only $[L/4, 3L/4]$ Half-Model Jacobi. \textbf{(B)} Dense \texttt{Qwen3-4B} \texttt{w\_write} suppresses lexical layers ($-0.43$) and selects mid-deep blocks ($+1.89, +1.55$). \textbf{(C)} Multi-timescale $\lambda$ spectrum.}
+  \label{fig:xray}
+\end{figure}
+
+\subsection{Law 3: Progressive 2D Cascade Beats Weight Souping on 128-Expert MoEs}
+Shard-wise linear weight averaging (\texttt{soup}) scored $86.81\%$ vs.\ \textbf{87.36\%} (\textbf{100.00\%} AMC 23) for Progressive 2D Cascade at $P=2$, and $85.97\%$ vs.\ \textbf{88.61\%} at $P=3$: because \texttt{TML-d24} routes top-4 out of 128 fine-grained experts per layer, function-space KL distillation (\texttt{--distill-hid-beta 0.0}) sharpens expert routing rather than blurring it.
+
+\subsection{Law 4: Zero-KV Day-0 \texttt{vLLM} Packing \& Fair Same-Kernel Benchmarking}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.98\textwidth]{assets/fig6_inkling_cudagraph_speed.png}
+  \caption{\textbf{Official Day-0 \texttt{vLLM} ($B=1$) Decode Speed \& End-to-End Solve Latency.} Under identical \texttt{layer.blend} kernels against untouched \texttt{Stock}, Loop-2D retains $87.9\%\text{--}99.3\%$ decode TPS ($+0\text{ B}$ KV) with \textbf{64/64 exact greedy parity}.}
+  \label{fig:vllm}
+\end{figure}
+
+Both \texttt{loop2d/vllm\_plugin.py} and \texttt{loop2d/vllm\_plugin\_minimal.py} store cross-token carry inside the unused $[832:976)$ head-padding channels of \texttt{layers[0..5].conv\_state} ($+0\text{ B}$ VRAM, full \texttt{CUDAGraph} compatibility, \textbf{64/64 exact greedy token parity} at both \texttt{PF=1} and \texttt{PF=2}), retaining $98.2\%$ ($P=2$) and $99.3\%$ ($P=3$) of untouched \texttt{Stock} throughput under identical \texttt{vLLM} kernels.
+
+\section{Reproducing Baselines \& Best Practices Directly from Overleaf}
+
+Downloading this Overleaf project (\texttt{Menu $\to$ Download $\to$ Source}) yields a \textbf{100\% standalone, sanitized Python package} starting strictly from public base weights (\texttt{TML-d24-varloop-bf16/nvfp4} and \texttt{Qwen3-4B-Base}) with \textbf{zero undefined intermediate checkpoints}:
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Instant CPU/GPU Invariant \& Packing Verification ($<15\text{ s}$):} Run \texttt{bash REPRODUCE\_BEST\_PRACTICES.sh check} to execute \texttt{tests/test\_2d\_attnres.py}, \texttt{tests/test\_2d\_attnres\_ablations.py}, and \texttt{examples/quickstart\_2d\_attnres.py} (verifying \texttt{0.00e+00} step-0 identity, Core-Only Half-Model Jacobi, \texttt{Original TR} $2{,}776$-param \& \texttt{2D-AttnRes} $189{,}956$-param dense modes, \texttt{96--672\,B} surgical exports, and benchmark decontamination).
+  \item \textbf{Complete Baseline Suite:} Run \texttt{baselines\_stock\_eval} (untouched \texttt{Stock} $P{=}1\dots 4$ on competition math \& zero-shot GPQA-Diamond), \texttt{baselines\_26m\_and\_wirecut} (matched 26M \texttt{std} SFT at $P{=}1\dots 3$ + identical-weights \texttt{--carry-cut} causal ablation), \texttt{baselines\_dense\_qwen3\_4b} (\texttt{std}, \texttt{orig\_tr} [Cai et al., 2026], and \texttt{attnres\_2d} at $0.50\text{B}$ tokens), and \texttt{vllm\_fair\_bench} (untouched \texttt{Stock} $P{=}1\dots 4$ speed \& TTFT on isolated GPUs).
+  \item \textbf{Closed-DAG Best-Practice Chain:} Preview every command via \texttt{DRY\_RUN=1 bash REPRODUCE\_BEST\_PRACTICES.sh all} (covering \texttt{pack} $\to$ \texttt{train\_stage\_a\_warmups} $\to$ \texttt{train\_p3\_max} $\to$ \texttt{train\_p2\_cascade\_and\_grid} $\to$ \texttt{train\_p1\_cascade} $\to$ \texttt{export\_minimal} $\to$ \texttt{train\_minimal\_champions} $\to$ \texttt{eval\_champions\_32k} $\to$ \texttt{vllm\_fair\_bench}).
+\end{enumerate}
+
+\clearpage
+\appendix
+\section{Live Embedded Core Source Code \& Reproduction Playbook}
+
+Every code listing below is pulled \textbf{directly via \texttt{\textbackslash lstinputlisting}} from the live files inside this Overleaf project, guaranteeing exact line-for-line parity between this PDF and the downloadable source archive.
+
+\subsection{Complete Best-Practice Reproduction Playbook (\texttt{REPRODUCE\_BEST\_PRACTICES.sh})}
+\lstinputlisting[language=bash,style=loopstyle]{REPRODUCE_BEST_PRACTICES.sh}
+
+\subsection{Core Mathematical Primitives (\texttt{loop2d/pool.py})}
+\lstinputlisting[language=Python,style=loopstyle]{loop2d/pool.py}
+
+\subsection{Zero-Retrain 96--672 Byte Surgical Minimalist Exporter (\texttt{scripts/export\_surgical\_minimal.py})}
+\lstinputlisting[language=Python,style=loopstyle]{scripts/export_surgical_minimal.py}
+
+\subsection{Exact Core-Only Half-Model Jacobi Forward (\texttt{loop2d/looped\_moe.py}, Lines 2386--2520)}
+\lstinputlisting[language=Python,style=loopstyle,firstline=2386,lastline=2520]{loop2d/looped_moe.py}
+
+\subsection{FSDP2 Chunked 200k-Vocab Softcap CE \& Progressive 2D Cascade Distillation (\texttt{scripts/train\_looped\_moe.py}, Lines 67--237)}
+\lstinputlisting[language=Python,style=loopstyle,firstline=67,lastline=237]{scripts/train_looped_moe.py}
+
+\subsection{Official Day-0 \texttt{vLLM} Ultra-Minimal Zero-KV Plugin (\texttt{loop2d/vllm\_plugin\_minimal.py})}
+\lstinputlisting[language=Python,style=loopstyle]{loop2d/vllm_plugin_minimal.py}
+
+\end{document}

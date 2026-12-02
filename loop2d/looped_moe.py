@@ -29,15 +29,12 @@ from torch.utils.checkpoint import checkpoint
 
 from loop2d.pool import (
     attnres_2d_pool,
-    init_lerp_gate_linear,
     init_multiscale_lambda_logits,
     rmsnorm_unweighted,
     sample_next_token,
     shift_carry,
     shift_state_pair,
     update_contractive_carry,
-    update_lerp_carry_parallel,
-    update_lerp_carry_step,
 )
 
 try:
@@ -1779,42 +1776,56 @@ class AttnRes2DLoopedMoE(nn.Module):
     """26.4B Looped MoE (`TML-d24-varloop-research`) retrofitted with Unified 2D-AttnRes.
 
     Modes:
-      - `"std"`: Stock TML-d24-varloop (0 added params, 1 pass).
-      - `"attnres_2d"`: Unified 2D-AttnRes Pool + 1-Line Contractive Gate λ at `3L/4`
+      - `"std"`: Stock TML-d24-varloop (0 added params, P = 1..5 vertical passes).
+      - `"attnres_2d_minimal"`: Core-Only `[L/4, 3L/4]` Half-Model Jacobi + 0-parameter fixed
+        multi-timescale buffer `λ = linspace(0.25, 0.95, D)` + single `1×D` carry `H_t`
+        (24–36 scalars = 96–144 B at P=2,3 with `core_att_only=True`; 60–72 scalars = 240–288 B
+        at P=1 with `keep_ws=True`; +0 B KV).
+      - `"attnres_2d"` / `"loop_2d"`: Unified 2D-AttnRes Pool + 1-Line Contractive Gate λ at `3L/4`
         (2,448 scalars = 9.8 KB fp32 at P=1; 2,520 scalars = 10.1 KB at P=2; +0 B KV).
-      - `"attnres_2d_lerp"`: Keeps 100% of champion 2D-AttnRes native `BlockAttnRes +
-        MessageGate + ws_state` read pool unchanged while upgrading ONLY the static `λ` write
-        at `3L/4` to a 1-gate content-adaptive convex Lerp (`(1 - beta_t) * H_{t-1} + beta_t * u_hat_t`).
+      - `"attnres_2d_grid"`: Pass-aligned 2D-AttnRes Pool + per-pass Contractive Gate λ at `3L/4`
+        (4,728 scalars = 18.9 KB at P=2; 7,104 scalars = 28.4 KB fp32 at P=3; +0 B KV).
     """
 
     VALID_MODES = (
         "std",
+        "loop_2d",
         "attnres_2d",
-        "attnres_2d_lerp",
-        "attnres_2d_pure",
-        "attnres_2d_pure_lerp",
         "attnres_2d_grid",
+        "attnres_2d_minimal",
     )
-    EXTRA_PREFIXES = ("g_h_", "theta_lambda", "w_beta")
+    EXTRA_PREFIXES = ("g_h_", "theta_lambda")
 
     def __init__(
         self,
         cfg: Inkling2Config,
         mode: str = "attnres_2d",
         msg0_pool_init: float = 0.35,
-        vec_heads: int = 16,
         grad_checkpoint: bool = False,
         attn_backend: str = "flex",
+        core_only_jacobi: bool | None = None,
+        fixed_lambda: bool | None = None,
+        const_lambda: float | None = None,
+        core_att_only: bool = False,
+        keep_ws: bool = False,
     ):
         super().__init__()
         if mode not in self.VALID_MODES:
             raise ValueError(f"Unknown mode={mode!r}; expected one of {self.VALID_MODES}")
+        if mode == "loop_2d":
+            mode = "attnres_2d_grid" if cfg.loop_num_passes >= 3 else "attnres_2d"
         self.cfg = cfg
         self.mode = mode
+        self.is_minimal = mode == "attnres_2d_minimal"
+        self.keep_ws = bool(keep_ws)
         self.has_carry = mode != "std"
-        self.has_ws = mode in ("attnres_2d", "attnres_2d_lerp")
+        self.has_ws = bool(mode == "attnres_2d" or (self.is_minimal and self.keep_ws))
         self.is_grid = mode == "attnres_2d_grid"
-        self.use_lerp_write = mode in ("attnres_2d_lerp", "attnres_2d_pure_lerp")
+        self.core_only_jacobi = bool(self.is_minimal if core_only_jacobi is None else core_only_jacobi)
+        self.fixed_lambda = bool(self.is_minimal if fixed_lambda is None else fixed_lambda)
+        self.const_lambda = float(const_lambda) if const_lambda is not None else None
+        self.core_att_only = bool(core_att_only)
+        self._cached_fixed_lam: torch.Tensor | None = None
         self.msg0_pool_init = float(msg0_pool_init)
         self.grad_checkpoint = grad_checkpoint
         self.attn_backend = (
@@ -1834,54 +1845,69 @@ class AttnRes2DLoopedMoE(nn.Module):
 
         if self.has_carry:
             dim = cfg.hidden_size
-            # Zero-initialized scalar gates into every native BlockAttnRes & MessageAttnRes pool
-            self.g_h_pre_att = nn.Parameter(torch.zeros(self.loop_start - 1, dtype=torch.float32))
-            self.g_h_pre_mlp = nn.Parameter(torch.zeros(self.loop_start, dtype=torch.float32))
-            self.g_h_core_att = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
-            self.g_h_core_mlp = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
-            self.g_h_post_att = nn.Parameter(torch.zeros(self.post_len, dtype=torch.float32))
-            self.g_h_post_mlp = nn.Parameter(torch.zeros(self.post_len, dtype=torch.float32))
-            self.g_h_final = nn.Parameter(torch.zeros((), dtype=torch.float32))
-
-            if self.has_ws:
-                # Pass-0 MessageGate cross-token read
-                self.g_h_msg0 = nn.Parameter(torch.zeros(self.core_len, 4, dtype=torch.float32))
-                self.g_h_msg0_pool = nn.Parameter(torch.full((self.core_len, 4), self.msg0_pool_init, dtype=torch.float32))
-            else:
-                self.register_parameter("g_h_msg0", None)
+            if self.is_minimal:
+                # Minimal Core-Only [L/4, 3L/4]: Prelude, Postlude, and cross-pass msg_pool are all None.
+                self.register_parameter("g_h_pre_att", None)
+                self.register_parameter("g_h_pre_mlp", None)
+                self.g_h_core_att = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
+                if self.core_att_only:
+                    self.register_parameter("g_h_core_mlp", None)
+                else:
+                    self.g_h_core_mlp = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
+                self.register_parameter("g_h_post_att", None)
+                self.register_parameter("g_h_post_mlp", None)
+                self.register_parameter("g_h_final", None)
+                if self.has_ws:
+                    self.g_h_msg0 = nn.Parameter(torch.zeros(self.core_len, 4, dtype=torch.float32))
+                else:
+                    self.register_parameter("g_h_msg0", None)
                 self.register_parameter("g_h_msg0_pool", None)
-            if self.loop_passes > 1:
-                self.g_h_msg_pool = nn.Parameter(torch.zeros(self.core_len, self.loop_passes - 1, 4, dtype=torch.float32))
-            else:
                 self.register_parameter("g_h_msg_pool", None)
+            else:
+                # Zero-initialized scalar gates into every native BlockAttnRes & MessageAttnRes pool
+                self.g_h_pre_att = nn.Parameter(torch.zeros(self.loop_start - 1, dtype=torch.float32))
+                self.g_h_pre_mlp = nn.Parameter(torch.zeros(self.loop_start, dtype=torch.float32))
+                self.g_h_core_att = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
+                self.g_h_core_mlp = nn.Parameter(torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32))
+                self.g_h_post_att = nn.Parameter(torch.zeros(self.post_len, dtype=torch.float32))
+                self.g_h_post_mlp = nn.Parameter(torch.zeros(self.post_len, dtype=torch.float32))
+                self.g_h_final = nn.Parameter(torch.zeros((), dtype=torch.float32))
 
-            if self.use_lerp_write:
-                eff_heads = vec_heads if (dim >= vec_heads and dim % vec_heads == 0) else 4
-                assert dim % eff_heads == 0, f"dim={dim} not divisible by vec_heads={eff_heads}"
-                self.vec_heads = eff_heads
-                self.w_beta = init_lerp_gate_linear(dim, vec_heads=self.vec_heads)
+                if self.has_ws:
+                    # Pass-0 MessageGate cross-token read
+                    self.g_h_msg0 = nn.Parameter(torch.zeros(self.core_len, 4, dtype=torch.float32))
+                    self.g_h_msg0_pool = nn.Parameter(torch.full((self.core_len, 4), self.msg0_pool_init, dtype=torch.float32))
+                else:
+                    self.register_parameter("g_h_msg0", None)
+                    self.register_parameter("g_h_msg0_pool", None)
+                if self.loop_passes > 1:
+                    self.g_h_msg_pool = nn.Parameter(torch.zeros(self.core_len, self.loop_passes - 1, 4, dtype=torch.float32))
+                else:
+                    self.register_parameter("g_h_msg_pool", None)
+
+            if self.fixed_lambda:
                 self.register_parameter("theta_lambda", None)
             else:
-                self.vec_heads = 0
-                lam_init = init_multiscale_lambda_logits(dim, 0.25, 0.95)
+                lam_init = (
+                    torch.full((dim,), math.log(self.const_lambda / (1.0 - self.const_lambda)), dtype=torch.float32)
+                    if self.const_lambda is not None
+                    else init_multiscale_lambda_logits(dim, 0.25, 0.95)
+                )
                 if self.is_grid:
                     lam_init = lam_init.unsqueeze(0).repeat(self.loop_passes, 1)
                 self.theta_lambda = nn.Parameter(lam_init)
-                self.w_beta = None
         else:
-            self.vec_heads = 0
             for pname in (
                 "g_h_pre_att", "g_h_pre_mlp", "g_h_core_att", "g_h_core_mlp",
                 "g_h_post_att", "g_h_post_mlp", "g_h_final",
                 "g_h_msg0", "g_h_msg0_pool", "g_h_msg_pool", "theta_lambda",
             ):
                 self.register_parameter(pname, None)
-            self.w_beta = None
 
     def count_added_params(self) -> int:
         if not self.has_carry:
             return 0
-        return int(sum(p.numel() for n, p in self.named_parameters() if n.startswith(self.EXTRA_PREFIXES)))
+        return int(sum(p.numel() for n, p in self.named_parameters() if n.startswith(self.EXTRA_PREFIXES) and p.requires_grad))
 
     def _zero_carry(self, B: int, T: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
         if self.is_grid:
@@ -1895,8 +1921,6 @@ class AttnRes2DLoopedMoE(nn.Module):
         target_p = inst.loop_passes
         for k, v in st.items():
             if not inst.has_ws and k in ("g_h_msg0", "g_h_msg0_pool"):
-                continue
-            if k.startswith("w_beta.") and inst.w_beta is None:
                 continue
             if k == "theta_lambda":
                 if inst.theta_lambda is None:
@@ -1937,7 +1961,7 @@ class AttnRes2DLoopedMoE(nn.Module):
                     adapted[k] = torch.cat([v, pad_m], dim=1).contiguous()
             else:
                 adapted[k] = v
-        return adapted
+        return {k: v for k, v in adapted.items() if getattr(inst, k, None) is not None}
 
     @classmethod
     def from_bf16_dir(
@@ -1947,46 +1971,46 @@ class AttnRes2DLoopedMoE(nn.Module):
         loop_num_passes: int | None = None,
         extra_path: Path | None = None,
         msg0_pool_init: float = 0.35,
-        vec_heads: int = 16,
         grad_checkpoint: bool = False,
         attn_backend: str = "flex",
         dtype: torch.dtype = torch.bfloat16,
         device: str | torch.device = "cpu",
+        core_only_jacobi: bool | None = None,
+        fixed_lambda: bool | None = None,
+        const_lambda: float | None = None,
+        core_att_only: bool | None = None,
+        keep_ws: bool | None = None,
     ) -> "AttnRes2DLoopedMoE":
         cfg = Inkling2Config.from_json(ckpt_dir / "config.json", loop_num_passes=loop_num_passes)
         extra_p = extra_path if extra_path is not None else (ckpt_dir / "attnres_2d_extra.pt")
-        if extra_path is None and not extra_p.exists():
-            extra_p = ckpt_dir / "sdtr_extra.pt"
-        if extra_p.exists():
-            extra_meta = torch.load(extra_p, map_location="cpu", weights_only=False)
-            if extra_meta.get("vec_heads"):
-                vec_heads = int(extra_meta["vec_heads"])
-            if mode != "std":
-                raw_st_chk = extra_meta.get("attnres_2d_state") or extra_meta.get("sdtr_state") or {}
-                has_lerp_w = "w_beta.weight" in raw_st_chk
-                has_static_lam = "theta_lambda" in raw_st_chk
-                if mode in ("attnres_2d_lerp", "attnres_2d_pure_lerp") and has_static_lam and not has_lerp_w:
-                    raise ValueError(
-                        f"Checkpoint {extra_p} contains static weights (`theta_lambda`), "
-                        f"but `--mode {mode}` was requested."
-                    )
-                if mode in ("attnres_2d", "attnres_2d_pure", "attnres_2d_grid") and has_lerp_w and not has_static_lam:
-                    raise ValueError(
-                        f"Checkpoint {extra_p} contains Lerp weights (`w_beta`), "
-                        f"but `--mode {mode}` was requested."
-                    )
-        else:
-            extra_meta = None
+        extra_meta = torch.load(extra_p, map_location="cpu", weights_only=False) if extra_p.exists() else None
         fp32_sub = (
             "e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution",
             "post_mlp_convolution", "sconv.conv1d", "attention_input", "mlp_input",
             "final_input", "message_input", "message_gate_proj", "forget_gate_proj",
-            "theta_lambda", "g_h_", "w_beta",
+            "theta_lambda", "g_h_",
+        )
+        eff_core_att_only = (
+            bool(extra_meta.get("core_att_only", False))
+            if (core_att_only is None and extra_meta is not None)
+            else bool(core_att_only)
+        )
+        eff_const_lam = (
+            extra_meta.get("const_lambda")
+            if (const_lambda is None and extra_meta is not None and extra_meta.get("const_lambda") is not None)
+            else const_lambda
+        )
+        eff_keep_ws = (
+            bool(extra_meta.get("keep_ws", False))
+            if (keep_ws is None and extra_meta is not None)
+            else bool(keep_ws)
         )
         with torch.device("meta"):
             inst = cls(
-                cfg, mode=mode, msg0_pool_init=msg0_pool_init, vec_heads=vec_heads,
+                cfg, mode=mode, msg0_pool_init=msg0_pool_init,
                 grad_checkpoint=grad_checkpoint, attn_backend=attn_backend,
+                core_only_jacobi=core_only_jacobi, fixed_lambda=fixed_lambda,
+                const_lambda=eff_const_lam, core_att_only=eff_core_att_only, keep_ws=eff_keep_ws,
             )
         for name, p in inst.named_parameters():
             p.data = p.data.to(torch.float32 if any(s in name for s in fp32_sub) else dtype)
@@ -1996,24 +2020,16 @@ class AttnRes2DLoopedMoE(nn.Module):
 
         if inst.has_carry:
             with torch.no_grad():
-                inst.g_h_pre_att.zero_()
-                inst.g_h_pre_mlp.zero_()
-                inst.g_h_core_att.zero_()
-                inst.g_h_core_mlp.zero_()
-                inst.g_h_post_att.zero_()
-                inst.g_h_post_mlp.zero_()
-                inst.g_h_final.zero_()
-                if inst.g_h_msg0 is not None:
-                    inst.g_h_msg0.zero_()
+                for g_name in (
+                    "g_h_pre_att", "g_h_pre_mlp", "g_h_core_att", "g_h_core_mlp",
+                    "g_h_post_att", "g_h_post_mlp", "g_h_final", "g_h_msg0", "g_h_msg_pool",
+                ):
+                    gp = getattr(inst, g_name, None)
+                    if gp is not None:
+                        gp.zero_()
                 if inst.g_h_msg0_pool is not None:
                     inst.g_h_msg0_pool.fill_(msg0_pool_init)
-                if inst.g_h_msg_pool is not None:
-                    inst.g_h_msg_pool.zero_()
-                if inst.use_lerp_write and inst.w_beta is not None:
-                    inst.w_beta.weight.zero_()
-                    retain = torch.linspace(0.50, 0.96, inst.vec_heads, dtype=torch.float32, device=device)
-                    inst.w_beta.bias.copy_(torch.log((1.0 - retain) / retain))
-                elif inst.theta_lambda is not None:
+                if inst.theta_lambda is not None:
                     lam_1d = init_multiscale_lambda_logits(cfg.hidden_size, 0.25, 0.95).to(device)
                     if inst.is_grid:
                         inst.theta_lambda.copy_(lam_1d.unsqueeze(0).expand(inst.loop_passes, -1))
@@ -2037,7 +2053,7 @@ class AttnRes2DLoopedMoE(nn.Module):
             raise RuntimeError(f"Missing keys in {ckpt_dir}: {missing[:10]}")
 
         if inst.has_carry and extra_meta is not None:
-            raw_st = extra_meta.get("attnres_2d_state") or extra_meta.get("sdtr_state") or {}
+            raw_st = extra_meta.get("attnres_2d_state") or {}
             inst.load_state_dict(cls._adapt_extra_state(raw_st, inst), strict=False)
         return inst
 
@@ -2127,6 +2143,45 @@ class AttnRes2DLoopedMoE(nn.Module):
             h_carry=h_carry, g_h_att=g_h_att, g_h_mlp=g_h_mlp,
         )
 
+    def _get_lambda_logits(self, device: torch.device) -> torch.Tensor:
+        if self.theta_lambda is not None:
+            return self.theta_lambda
+        buf = self._cached_fixed_lam
+        if buf is None or buf.device != device or buf.is_meta:
+            dim = self.cfg.hidden_size
+            base_1d = (
+                torch.full((dim,), math.log(self.const_lambda / (1.0 - self.const_lambda)), dtype=torch.float32, device=device)
+                if self.const_lambda is not None
+                else init_multiscale_lambda_logits(dim, 0.25, 0.95).to(device=device)
+            )
+            buf = base_1d.unsqueeze(0).repeat(self.loop_passes, 1) if self.is_grid else base_1d
+            self._cached_fixed_lam = buf
+        return buf
+
+    def export_extra_state_dict(self, learned_map: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Build canonical `attnres_2d_extra.pt` dict (zero-filling omitted gates so Day-0 vLLM works out-of-the-box)."""
+        if not self.has_carry:
+            return {}
+        out: dict[str, torch.Tensor] = {
+            "g_h_pre_att": learned_map.get("g_h_pre_att", torch.zeros(self.loop_start - 1, dtype=torch.float32)),
+            "g_h_pre_mlp": learned_map.get("g_h_pre_mlp", torch.zeros(self.loop_start, dtype=torch.float32)),
+            "g_h_core_att": learned_map.get("g_h_core_att", torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32)),
+            "g_h_core_mlp": learned_map.get("g_h_core_mlp", torch.zeros(self.core_len, self.loop_passes, dtype=torch.float32)),
+            "g_h_post_att": learned_map.get("g_h_post_att", torch.zeros(self.post_len, dtype=torch.float32)),
+            "g_h_post_mlp": learned_map.get("g_h_post_mlp", torch.zeros(self.post_len, dtype=torch.float32)),
+            "g_h_final": learned_map.get("g_h_final", torch.zeros((), dtype=torch.float32)),
+        }
+        if "theta_lambda" in learned_map:
+            out["theta_lambda"] = learned_map["theta_lambda"]
+        else:
+            out["theta_lambda"] = self._get_lambda_logits(torch.device("cpu")).detach().float().cpu().contiguous()
+        if self.has_ws and "g_h_msg0" in learned_map and "g_h_msg0_pool" not in learned_map:
+            out["g_h_msg0_pool"] = torch.zeros(self.core_len, 4, dtype=torch.float32)
+        for k, v in learned_map.items():
+            if k not in out:
+                out[k] = v
+        return out
+
     def _update_carry(
         self,
         h_prev: torch.Tensor,
@@ -2134,21 +2189,44 @@ class AttnRes2DLoopedMoE(nn.Module):
         doc_start_mask: torch.Tensor | None = None,
         is_step: bool = False,
     ) -> torch.Tensor:
-        if self.use_lerp_write and self.w_beta is not None:
-            if is_step:
-                return update_lerp_carry_step(
-                    h_prev, write_signal, self.w_beta, self.vec_heads, eps=self.cfg.rms_norm_eps,
-                )
-            return update_lerp_carry_parallel(
-                write_signal, self.w_beta, self.vec_heads,
-                doc_start_mask=doc_start_mask, eps=self.cfg.rms_norm_eps, out_dtype=h_prev.dtype,
-            )
-        assert self.theta_lambda is not None
-        return update_contractive_carry(h_prev, write_signal, self.theta_lambda, eps=self.cfg.rms_norm_eps)
+        lam_logits = self._get_lambda_logits(h_prev.device)
+        return update_contractive_carry(h_prev, write_signal, lam_logits, eps=self.cfg.rms_norm_eps)
 
-    def _forward_one_pass(
+    def _forward_prelude(
         self,
         input_ids: torch.LongTensor,
+        pool_pre: torch.Tensor | None,
+        position_ids: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        bm_full: Any,
+        bm_swa: Any,
+        m_full: torch.Tensor | None,
+        m_swa: torch.Tensor | None,
+        rel_dist: torch.Tensor | None,
+        cache: Inkling2Cache | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.model.embed_tokens(input_ids)
+        bs = h.new_zeros(*h.shape[:-1], 0, h.shape[-1])
+        has_pre_c = (pool_pre is not None) and (self.g_h_pre_att is not None or self.g_h_pre_mlp is not None)
+        p_pre = pool_pre if has_pre_c else None
+        for l_idx in range(self.loop_start):
+            layer = self.model.layers[l_idx]
+            gh_att = self.g_h_pre_att[l_idx - 1] if (p_pre is not None and self.g_h_pre_att is not None and l_idx > 0) else None
+            gh_mlp = self.g_h_pre_mlp[l_idx] if (p_pre is not None and self.g_h_pre_mlp is not None) else None
+            new_h = self._run_layer(
+                layer, h, bs, position_ids, None, cache, l_idx, seq_idx,
+                bm_full, bm_swa, m_full, m_swa, rel_dist,
+                h_carry=p_pre, g_h_att=gh_att, g_h_mlp=gh_mlp,
+            )
+            if layer.is_block_boundary:
+                bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
+            h = new_h
+        return h, bs
+
+    def _forward_core_postlude(
+        self,
+        pre_h: torch.Tensor,
+        pre_bs: torch.Tensor,
         h_carry: torch.Tensor | None,
         position_ids: torch.Tensor,
         seq_idx: torch.Tensor | None,
@@ -2164,28 +2242,9 @@ class AttnRes2DLoopedMoE(nn.Module):
         is_step: bool = False,
         active_loop_passes: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Run one pass through Prelude -> Looped Core -> (optional) Postlude."""
         eff_passes = int(active_loop_passes) if active_loop_passes is not None else self.loop_passes
-        h = self.model.embed_tokens(input_ids)
-        bs = h.new_zeros(*h.shape[:-1], 0, h.shape[-1])
         has_c = self.has_carry and (h_carry is not None)
-        pool_pre = (h_carry[:, :, 0, :] if self.is_grid else h_carry) if has_c else None
-
-        # 1. Prelude: layers 0..5
-        for l_idx in range(self.loop_start):
-            layer = self.model.layers[l_idx]
-            gh_att = self.g_h_pre_att[l_idx - 1] if (pool_pre is not None and l_idx > 0) else None
-            gh_mlp = self.g_h_pre_mlp[l_idx] if pool_pre is not None else None
-            new_h = self._run_layer(
-                layer, h, bs, position_ids, None, cache, l_idx, seq_idx,
-                bm_full, bm_swa, m_full, m_swa, rel_dist,
-                h_carry=pool_pre, g_h_att=gh_att, g_h_mlp=gh_mlp,
-            )
-            if layer.is_block_boundary:
-                bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
-            h = new_h
-
-        pre_h, pre_bs = h, bs
+        h, bs = pre_h, pre_bs
         num_pre_blocks = pre_bs.shape[-2]
         grid_next_list: list[torch.Tensor] = []
 
@@ -2217,13 +2276,13 @@ class AttnRes2DLoopedMoE(nn.Module):
 
                 ws_msgs = None
                 g_ws = None
-                if self.has_ws and p_idx == 0 and ws_state is not None and self.g_h_msg0 is not None and self.g_h_msg0_pool is not None:
-                    gm0p = self.g_h_msg0_pool[local_idx] if pool_p is not None else None
+                if self.has_ws and p_idx == 0 and ws_state is not None and self.g_h_msg0 is not None:
+                    gm0p = self.g_h_msg0_pool[local_idx] if (pool_p is not None and self.g_h_msg0_pool is not None) else None
                     ws_msgs = self.model.message_input(ws_state[0], ws_state[1], local_idx, h_carry=pool_p, gamma_h=gm0p)
                     g_ws = self.g_h_msg0[local_idx]
 
-                gh_att = self.g_h_core_att[local_idx, p_gate_idx] if pool_p is not None else None
-                gh_mlp = self.g_h_core_mlp[local_idx, p_gate_idx] if pool_p is not None else None
+                gh_att = self.g_h_core_att[local_idx, p_gate_idx] if (pool_p is not None and self.g_h_core_att is not None) else None
+                gh_mlp = self.g_h_core_mlp[local_idx, p_gate_idx] if (pool_p is not None and self.g_h_core_mlp is not None) else None
                 new_h = self._run_layer(
                     layer, h, bs, position_ids, msgs, cache, vis_idx, seq_idx,
                     bm_full, bm_swa, m_full, m_swa, rel_dist,
@@ -2234,18 +2293,21 @@ class AttnRes2DLoopedMoE(nn.Module):
                     bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
                 h = new_h
 
-            if self.is_grid and has_c and self.theta_lambda is not None:
+            if self.is_grid and has_c:
                 assert h_carry is not None
+                lam_grid = self._get_lambda_logits(h_carry.device)
                 grid_next_list.append(
                     update_contractive_carry(
                         h_carry[:, :, p_gate_idx, :],
                         h.float() - pre_h.float(),
-                        self.theta_lambda[p_gate_idx],
+                        lam_grid[p_gate_idx],
                         eps=self.cfg.rms_norm_eps,
                     )
                 )
 
         # Carry Update strictly at Core exit (layer 18 == 3L/4)!
+        if getattr(self, "_want_core_delta", False):
+            self._last_core_delta = h - pre_h
         h_next: torch.Tensor | None = None
         ws_next: tuple[torch.Tensor, torch.Tensor] | None = None
         if has_c and h_carry is not None:
@@ -2260,17 +2322,20 @@ class AttnRes2DLoopedMoE(nn.Module):
         if not need_postlude:
             return None, h_next, ws_next
 
+        has_post_c = has_c and (
+            self.g_h_post_att is not None or self.g_h_post_mlp is not None or self.g_h_final is not None
+        )
         pool_post = (
             (h_carry[:, :, min(eff_passes, self.loop_passes) - 1, :] if self.is_grid else h_carry)
-            if has_c
+            if has_post_c
             else None
         )
         # 3. Postlude (Readout Zone): layers 18..23 (ZERO carry writes!)
         for post_i in range(self.post_len):
             l_idx = self.loop_end + post_i
             layer = self.model.layers[l_idx]
-            gh_att = self.g_h_post_att[post_i] if pool_post is not None else None
-            gh_mlp = self.g_h_post_mlp[post_i] if pool_post is not None else None
+            gh_att = self.g_h_post_att[post_i] if (pool_post is not None and self.g_h_post_att is not None) else None
+            gh_mlp = self.g_h_post_mlp[post_i] if (pool_post is not None and self.g_h_post_mlp is not None) else None
             new_h = self._run_layer(
                 layer, h, bs, position_ids, None, cache, l_idx, seq_idx,
                 bm_full, bm_swa, m_full, m_swa, rel_dist,
@@ -2280,13 +2345,49 @@ class AttnRes2DLoopedMoE(nn.Module):
                 bs = torch.cat([bs, h.unsqueeze(-2)], dim=-2)
             h = new_h
 
-        gh_fin = self.g_h_final if pool_post is not None else None
+        gh_fin = self.g_h_final if (pool_post is not None and self.g_h_final is not None) else None
         h = self.model.final_input(bs, h, h_carry=pool_post, gamma_h=gh_fin)[0]
         h = self.model.norm(h).to(self.lm_head.weight.dtype)
         return h, h_next, ws_next
 
+    def _forward_one_pass(
+        self,
+        input_ids: torch.LongTensor,
+        h_carry: torch.Tensor | None,
+        position_ids: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        bm_full: Any,
+        bm_swa: Any,
+        m_full: torch.Tensor | None,
+        m_swa: torch.Tensor | None,
+        rel_dist: torch.Tensor | None,
+        need_postlude: bool,
+        cache: Inkling2Cache | None = None,
+        ws_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        doc_start_mask: torch.Tensor | None = None,
+        is_step: bool = False,
+        active_loop_passes: int | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Run one pass through Prelude -> Looped Core -> (optional) Postlude."""
+        has_c = self.has_carry and (h_carry is not None)
+        pool_pre = (h_carry[:, :, 0, :] if self.is_grid else h_carry) if has_c else None
+        pre_h, pre_bs = self._forward_prelude(
+            input_ids, pool_pre, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist, cache=cache,
+        )
+        return self._forward_core_postlude(
+            pre_h, pre_bs, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+            need_postlude=need_postlude, cache=cache, ws_state=ws_state, doc_start_mask=doc_start_mask,
+            is_step=is_step, active_loop_passes=active_loop_passes,
+        )
+
     def compute_logits(self, h: torch.Tensor) -> torch.Tensor:
         return _softcap(self.lm_head(h).float(), self.cfg.final_logit_softcapping)
+
+    def _can_use_core_only(self) -> bool:
+        return bool(
+            self.core_only_jacobi
+            or (self.g_h_pre_att is None and self.g_h_pre_mlp is None)
+        )
 
     def forward_multipass(
         self,
@@ -2296,34 +2397,62 @@ class AttnRes2DLoopedMoE(nn.Module):
         doc_start_mask: torch.Tensor | None = None,
         return_hidden: bool = False,
         active_loop_passes: int | None = None,
+        return_core_delta: bool = False,
+        force_no_carry: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Exact sub-readout K-pass Jacobi parallel forward (passes 1..K-1 skip Postlude & LM head)."""
+        """Exact sub-readout (or Core-Only `[L/4, 3L/4]`) K-pass Jacobi parallel forward."""
         B, T = input_ids.shape
         device = input_ids.device
         dtype = self.lm_head.weight.dtype
         position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist = self._build_masks(B, T, device, dtype, doc_start_mask)
 
-        if not self.has_carry:
-            h, _, _ = self._forward_one_pass(
-                input_ids, None, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
-                need_postlude=True, active_loop_passes=active_loop_passes,
-            )
+        if force_no_carry or (not self.has_carry):
+            self._want_core_delta = return_core_delta
+            try:
+                h, _, _ = self._forward_one_pass(
+                    input_ids, None, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                    need_postlude=True, active_loop_passes=active_loop_passes,
+                )
+            finally:
+                self._want_core_delta = False
             assert h is not None
-            return {"hidden": h} if return_hidden else {"logits": self.compute_logits(h)}
+            out_d: dict[str, torch.Tensor] = {"hidden": h} if return_hidden else {"logits": self.compute_logits(h)}
+            if return_core_delta and getattr(self, "_last_core_delta", None) is not None:
+                out_d["core_delta"] = self._last_core_delta
+                self._last_core_delta = None
+            return out_d
 
         h_carry = self._zero_carry(B, T, dtype, device)
         ws_in: tuple[torch.Tensor, torch.Tensor] | None = None
         no_grad_passes = max(0, passes - backprop_last)
         h_final: torch.Tensor | None = None
 
-        # ResearchBoost-Agent (train-opt-fsdp-multi-forward §1): hold FSDP2 shards across no_grad Jacobi passes
+        use_core_only = self._can_use_core_only()
+        pre_h: torch.Tensor | None = None
+        pre_bs: torch.Tensor | None = None
+        pre_h_ng: torch.Tensor | None = None
+        pre_bs_ng: torch.Tensor | None = None
+        if use_core_only:
+            if backprop_last > 0 and torch.is_grad_enabled():
+                pre_h, pre_bs = self._forward_prelude(
+                    input_ids, None, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                )
+                pre_h_ng, pre_bs_ng = pre_h.detach(), pre_bs.detach()
+            else:
+                with torch.no_grad():
+                    pre_h_ng, pre_bs_ng = self._forward_prelude(
+                        input_ids, None, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                    )
+                pre_h, pre_bs = pre_h_ng, pre_bs_ng
+
+        # ResearchBoost-Agent (train-opt-fsdp-multi-forward Sec. 1): hold FSDP2 shards across no_grad Jacobi passes
         eff_lp = int(active_loop_passes) if active_loop_passes is not None else self.loop_passes
         hold_layers: list[Any] = []
+        hold_start = self.loop_start if use_core_only else 0
         if _RBA_FSDP_HOLD and no_grad_passes > 0 and (no_grad_passes > 1 or eff_lp > 1):
-            for l_i in range(self.loop_end):
+            for l_i in range(hold_start, self.loop_end):
                 lyr = self.model.layers[l_i]
                 if hasattr(lyr, "set_reshard_after_forward") and hasattr(lyr, "reshard"):
-                    # Only toggle layers that are not already permanently held (e.g. Core on 16xH200)
                     if not getattr(lyr, "_rba_perm_hold", False):
                         lyr.set_reshard_after_forward(False)
                         hold_layers.append(lyr)
@@ -2333,11 +2462,19 @@ class AttnRes2DLoopedMoE(nn.Module):
                 is_last = (p == passes - 1)
                 if p < no_grad_passes:
                     with torch.no_grad():
-                        _, h_out, ws_out = self._forward_one_pass(
-                            input_ids, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
-                            need_postlude=False, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
-                            active_loop_passes=active_loop_passes,
-                        )
+                        if use_core_only:
+                            assert pre_h_ng is not None and pre_bs_ng is not None
+                            _, h_out, ws_out = self._forward_core_postlude(
+                                pre_h_ng, pre_bs_ng, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                                need_postlude=False, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
+                                active_loop_passes=active_loop_passes,
+                            )
+                        else:
+                            _, h_out, ws_out = self._forward_one_pass(
+                                input_ids, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                                need_postlude=False, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
+                                active_loop_passes=active_loop_passes,
+                            )
                     if hold_layers and p > 0:
                         RBA_COUNTERS["fsdp_hold_unshard_saved"] += len(hold_layers)
                     assert h_out is not None
@@ -2350,11 +2487,23 @@ class AttnRes2DLoopedMoE(nn.Module):
                             lyr.reshard()
                         hold_layers.clear()
                 else:
-                    h_final, h_out, ws_out = self._forward_one_pass(
-                        input_ids, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
-                        need_postlude=is_last, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
-                        active_loop_passes=active_loop_passes,
-                    )
+                    self._want_core_delta = bool(return_core_delta and is_last)
+                    try:
+                        if use_core_only:
+                            assert pre_h is not None and pre_bs is not None
+                            h_final, h_out, ws_out = self._forward_core_postlude(
+                                pre_h, pre_bs, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                                need_postlude=is_last, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
+                                active_loop_passes=active_loop_passes,
+                            )
+                        else:
+                            h_final, h_out, ws_out = self._forward_one_pass(
+                                input_ids, h_carry, position_ids, seq_idx, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                                need_postlude=is_last, ws_state=ws_in, doc_start_mask=doc_start_mask, is_step=False,
+                                active_loop_passes=active_loop_passes,
+                            )
+                    finally:
+                        self._want_core_delta = False
                     if not is_last:
                         assert h_out is not None
                         h_carry = shift_carry(h_out, doc_start_mask)
@@ -2364,7 +2513,11 @@ class AttnRes2DLoopedMoE(nn.Module):
                 lyr.set_reshard_after_forward(True)
                 lyr.reshard()
         assert h_final is not None
-        return {"hidden": h_final} if return_hidden else {"logits": self.compute_logits(h_final)}
+        out_res: dict[str, torch.Tensor] = {"hidden": h_final} if return_hidden else {"logits": self.compute_logits(h_final)}
+        if return_core_delta and getattr(self, "_last_core_delta", None) is not None:
+            out_res["core_delta"] = self._last_core_delta
+            self._last_core_delta = None
+        return out_res
 
     @torch.no_grad()
     def forward_exact_sequential(
@@ -2410,9 +2563,9 @@ class AttnRes2DLoopedMoE(nn.Module):
         for name, p in self.named_parameters():
             if not p.requires_grad:
                 continue
-            if name.startswith("g_h_") or name == "w_beta.bias":
+            if name.startswith("g_h_"):
                 scalar_p.append(p)
-            elif name in ("theta_lambda", "w_beta.weight"):
+            elif name == "theta_lambda":
                 lambda_p.append(p)
             elif lr_attnres_q > 0.0 and any(s in name for s in attnres_q_sub):
                 attnres_q_p.append(p)
@@ -2437,13 +2590,17 @@ class AttnRes2DLoopedMoE(nn.Module):
         if not self.has_carry:
             return {}
         tel: dict[str, Any] = {
-            "g_h_pre_att": [round(float(x), 4) for x in self.g_h_pre_att.detach().float().cpu().tolist()],
-            "g_h_pre_mlp": [round(float(x), 4) for x in self.g_h_pre_mlp.detach().float().cpu().tolist()],
-            "g_h_core_att_by_pass": [round(float(x), 4) for x in self.g_h_core_att.detach().float().abs().mean(dim=0).cpu().tolist()],
-            "g_h_core_mlp_by_pass": [round(float(x), 4) for x in self.g_h_core_mlp.detach().float().abs().mean(dim=0).cpu().tolist()],
-            "g_h_post_att_max": round(float(self.g_h_post_att.detach().float().abs().max().item()), 4),
-            "g_h_post_mlp_max": round(float(self.g_h_post_mlp.detach().float().abs().max().item()), 4),
-            "g_h_final": round(float(self.g_h_final.detach().float().item()), 4),
+            "core_only_jacobi": bool(self.core_only_jacobi),
+            "fixed_lambda": bool(self.fixed_lambda),
+            "core_att_only": bool(self.core_att_only),
+            "added_params": self.count_added_params(),
+            "g_h_pre_att": [round(float(x), 4) for x in self.g_h_pre_att.detach().float().cpu().tolist()] if self.g_h_pre_att is not None else [],
+            "g_h_pre_mlp": [round(float(x), 4) for x in self.g_h_pre_mlp.detach().float().cpu().tolist()] if self.g_h_pre_mlp is not None else [],
+            "g_h_core_att_by_pass": [round(float(x), 4) for x in self.g_h_core_att.detach().float().abs().mean(dim=0).cpu().tolist()] if self.g_h_core_att is not None else [],
+            "g_h_core_mlp_by_pass": [round(float(x), 4) for x in self.g_h_core_mlp.detach().float().abs().mean(dim=0).cpu().tolist()] if self.g_h_core_mlp is not None else [],
+            "g_h_post_att_max": round(float(self.g_h_post_att.detach().float().abs().max().item()), 4) if self.g_h_post_att is not None else 0.0,
+            "g_h_post_mlp_max": round(float(self.g_h_post_mlp.detach().float().abs().max().item()), 4) if self.g_h_post_mlp is not None else 0.0,
+            "g_h_final": round(float(self.g_h_final.detach().float().item()), 4) if self.g_h_final is not None else 0.0,
         }
         if self.g_h_msg0 is not None:
             gm0 = torch.tanh(self.g_h_msg0.detach().float().cpu())
@@ -2456,13 +2613,6 @@ class AttnRes2DLoopedMoE(nn.Module):
             tel["lambda_p10_p90"] = [round(float(lams.quantile(0.1).item()), 4), round(float(lams.quantile(0.9).item()), 4)]
             if self.is_grid and lams.ndim == 2:
                 tel["lambda_mean_by_pass"] = [round(float(x), 4) for x in lams.mean(dim=-1).tolist()]
-        if self.w_beta is not None:
-            beta_b = torch.sigmoid(self.w_beta.bias.detach().float().cpu())
-            retain_b = 1.0 - beta_b
-            tel["retain_bias_mean"] = round(float(retain_b.mean().item()), 4)
-            tel["retain_bias_p10_p90"] = [round(float(retain_b.quantile(0.1).item()), 4), round(float(retain_b.quantile(0.9).item()), 4)]
-            tel["beta_bias_mean"] = round(float(beta_b.mean().item()), 4)
-            tel["w_beta_rms"] = round(float(self.w_beta.weight.detach().float().pow(2).mean().sqrt().item()), 5)
         if self.g_h_msg_pool is not None:
             gmp = self.g_h_msg_pool.detach().float().cpu()
             tel["g_h_msg_pool_mean"] = round(float(gmp.abs().mean().item()), 4)
@@ -2711,16 +2861,32 @@ def generate_batch_looped_moe(
         ws_seq: tuple[torch.Tensor, torch.Tensor] | None = None
         v_mask = valid_p.unsqueeze(-1).to(dtype)
         v_mask_c = valid_p[:, :, None, None].to(dtype) if model.is_grid else v_mask
-        for _ in range(prefill_passes - 1):
-            _, h_out, ws_out = model._forward_one_pass(
-                p_ids, h_seq, pos_m, seq_m, bm_full, bm_swa, m_full, m_swa, rel_dist,
-                need_postlude=False, cache=None, ws_state=ws_seq, doc_start_mask=doc_start_p, is_step=False,
-                active_loop_passes=eff_lp,
+        use_co = model._can_use_core_only()
+        if prefill_passes > 1 and use_co:
+            pre_h_pf, pre_bs_pf = model._forward_prelude(
+                p_ids, None, pos_m, seq_m, bm_full, bm_swa, m_full, m_swa, rel_dist, cache=None,
             )
-            assert h_out is not None
-            h_seq = shift_carry(h_out, doc_start_p) * v_mask_c
-            ws_s = shift_state_pair(ws_out, doc_start_p)
-            ws_seq = (ws_s[0] * v_mask.unsqueeze(-2), ws_s[1] * v_mask) if ws_s is not None else None
+            for _ in range(prefill_passes - 1):
+                _, h_out, ws_out = model._forward_core_postlude(
+                    pre_h_pf, pre_bs_pf, h_seq, pos_m, seq_m, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                    need_postlude=False, cache=None, ws_state=ws_seq, doc_start_mask=doc_start_p, is_step=False,
+                    active_loop_passes=eff_lp,
+                )
+                assert h_out is not None
+                h_seq = shift_carry(h_out, doc_start_p) * v_mask_c
+                ws_s = shift_state_pair(ws_out, doc_start_p)
+                ws_seq = (ws_s[0] * v_mask.unsqueeze(-2), ws_s[1] * v_mask) if ws_s is not None else None
+        else:
+            for _ in range(prefill_passes - 1):
+                _, h_out, ws_out = model._forward_one_pass(
+                    p_ids, h_seq, pos_m, seq_m, bm_full, bm_swa, m_full, m_swa, rel_dist,
+                    need_postlude=False, cache=None, ws_state=ws_seq, doc_start_mask=doc_start_p, is_step=False,
+                    active_loop_passes=eff_lp,
+                )
+                assert h_out is not None
+                h_seq = shift_carry(h_out, doc_start_p) * v_mask_c
+                ws_s = shift_state_pair(ws_out, doc_start_p)
+                ws_seq = (ws_s[0] * v_mask.unsqueeze(-2), ws_s[1] * v_mask) if ws_s is not None else None
         cache.cur_conv_mask = valid_p if cache.pad_lens is not None else None
         h_p, h_next_seq, ws_next_seq = model._forward_one_pass(
             p_ids, h_seq, pos_p, None, None, None, None, None, None,

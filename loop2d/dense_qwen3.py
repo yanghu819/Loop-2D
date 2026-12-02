@@ -22,29 +22,24 @@ from loop2d.pool import (
     attnres_2d_anchored_pool,
     attnres_2d_simple_pool,
     docstarts_to_position_ids,
-    init_lerp_gate_linear,
     init_multiscale_lambda_logits,
     rmsnorm_unweighted,
     shift_carry,
     update_contractive_carry,
-    update_lerp_carry_parallel,
-    update_lerp_carry_step,
 )
 
 
 class AttnRes2DDense(nn.Module):
-    """Wrap a pretrained HuggingFace Qwen3/Llama-style CausalLM with Matrix-Free 2D-AttnRes.
+    """Wrap a pretrained HuggingFace Qwen3/Llama-style CausalLM with Matrix-Free 2D-AttnRes or Original TR.
 
     Modes:
       - `"std"`: Standard unmodified dense backbone (0 added params, 1 pass).
-      - `"attnres_2d"`: Anchored Unified 2D-AttnRes Pool + 1-Line Contractive Gate λ at `3L/4`
+      - `"orig_tr"`: Exact Original Temporal Residual baseline (Cai et al., 2026: dual `a/b` streams,
+        `L_out = L`, `lambda = 1`, `r_a / r_b / s_b` scalars + `phi_gain`; 2,776 params on Qwen3-4B).
+      - `"attnres_2d"`: Anchored Unified 2D-AttnRes Pool + 1-Line Contractive Gate lambda at `3L/4`
         (189,956 params on Qwen3-4B = 0.0047%).
       - `"attnres_2d_simple_read"`: Zero-Init standard softmax 2D-AttnRes read
-        (`h + rms(h) * g * Attn(q, RMSNorm(Pool))`) + 1-Line Contractive Gate λ.
-      - `"attnres_2d_lerp"`: Anchored Unified 2D-AttnRes Pool + 1-Gate Convex Lerp write
-        (`H_t = (1 - beta_t) * H_{t-1} + beta_t * RMSNorm(u_t)`).
-      - `"attnres_2d_lerp_simple"`: Zero-Init standard softmax 2D-AttnRes read + 1-Gate Convex Lerp
-        write (2-line textbook formulation, 0 matrices, 100% AdamW).
+        (`h + rms(h) * g * Attn(q, RMSNorm(Pool))`) + 1-Line Contractive Gate lambda.
       - `"attnres_2d_horiz_only"`: Single-variable ablation removing vertical depth blocks.
       - `"attnres_2d_vert_only"`: Single-variable ablation removing horizontal carry `H_{t-1}`.
       - `"attnres_2d_no_wwrite"`: Single-variable ablation removing `w_write` (`u_t = h_{L_out} - e_t`).
@@ -52,10 +47,9 @@ class AttnRes2DDense(nn.Module):
 
     VALID_MODES = (
         "std",
+        "orig_tr",
         "attnres_2d",
         "attnres_2d_simple_read",
-        "attnres_2d_lerp",
-        "attnres_2d_lerp_simple",
         "attnres_2d_horiz_only",
         "attnres_2d_vert_only",
         "attnres_2d_no_wwrite",
@@ -66,7 +60,6 @@ class AttnRes2DDense(nn.Module):
         base_model: nn.Module,
         mode: str = "attnres_2d",
         l_out: int | None = None,
-        vec_heads: int = 16,
         grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
@@ -80,36 +73,33 @@ class AttnRes2DDense(nn.Module):
         self.n_layers = int(self.config.num_hidden_layers)
         self.dim = int(self.config.hidden_size)
         self.eps = float(self.config.rms_norm_eps)
-        self.is_attnres = (mode != "std")
+        self.is_orig_tr = (mode == "orig_tr")
+        self.is_attnres = mode not in ("std", "orig_tr")
         self.use_v_blocks = mode in (
             "attnres_2d",
             "attnres_2d_simple_read",
-            "attnres_2d_lerp",
-            "attnres_2d_lerp_simple",
             "attnres_2d_vert_only",
             "attnres_2d_no_wwrite",
         )
         self.has_carry = mode in (
+            "orig_tr",
             "attnres_2d",
             "attnres_2d_simple_read",
-            "attnres_2d_lerp",
-            "attnres_2d_lerp_simple",
             "attnres_2d_horiz_only",
             "attnres_2d_no_wwrite",
         )
         self.use_wwrite = mode in (
             "attnres_2d",
             "attnres_2d_simple_read",
-            "attnres_2d_lerp",
-            "attnres_2d_lerp_simple",
         )
-        self.use_simple_read = mode in ("attnres_2d_simple_read", "attnres_2d_lerp_simple")
-        self.use_lerp_write = mode in ("attnres_2d_lerp", "attnres_2d_lerp_simple")
+        self.use_simple_read = (mode == "attnres_2d_simple_read")
 
-        # 6 vertical blocks across depth (block_size = L // 6) + configurable L_out (default 3L/4)
+        # 6 vertical blocks across depth (block_size = L // 6) + configurable L_out (default 3L/4; L for orig_tr)
         self.block_size = max(1, self.n_layers // 6)
         self.max_v_blocks = 1 + (self.n_layers - 1) // self.block_size
-        if self.has_carry:
+        if self.is_orig_tr:
+            self.l_out = int(l_out) if l_out is not None else self.n_layers
+        elif self.has_carry:
             raw_l_out = int(l_out) if l_out is not None else (3 * self.n_layers) // 4
             if not (1 <= raw_l_out <= self.n_layers):
                 raise ValueError(f"l_out={raw_l_out} must be in [1, {self.n_layers}]")
@@ -117,7 +107,21 @@ class AttnRes2DDense(nn.Module):
         else:
             self.l_out = 0
 
-        if self.is_attnres:
+        if self.is_orig_tr:
+            self.n_sub = 2 * self.n_layers
+            self.n_write_blocks = 0
+            for pname in ("q_2d", "g_read", "g_v", "g_h", "w_write", "theta_lambda"):
+                self.register_parameter(pname, None)
+            self.r_a = nn.Parameter(torch.ones(self.n_sub, dtype=torch.float32))
+            self.r_b = nn.Parameter(torch.zeros(self.n_sub, dtype=torch.float32))
+            self.s_b = nn.Parameter(torch.ones(2 * self.l_out, dtype=torch.float32))
+            with torch.no_grad():
+                emb_w = self.base.model.embed_tokens.weight
+                sigma_emb = 0.02 if emb_w.is_meta else float(emb_w.float().pow(2).mean().sqrt().item())
+            self.phi_gain = nn.Parameter(torch.full((self.dim,), sigma_emb, dtype=torch.float32))
+        elif self.is_attnres:
+            for pname in ("r_a", "r_b", "s_b", "phi_gain"):
+                self.register_parameter(pname, None)
             # 2L sublayers (Attn + MLP) + 1 final 2D-AttnRes readout before lm_head
             self.n_sub = 2 * self.n_layers + 1
             self.n_write_blocks = ((self.l_out - 1) // self.block_size + 1) if self.use_wwrite else 0
@@ -146,30 +150,17 @@ class AttnRes2DDense(nn.Module):
                 self.register_parameter("w_write", None)
 
             if self.has_carry:
-                if self.use_lerp_write:
-                    eff_heads = vec_heads if (self.dim >= vec_heads and self.dim % vec_heads == 0) else 4
-                    assert self.dim % eff_heads == 0, f"dim={self.dim} not divisible by vec_heads={eff_heads}"
-                    self.vec_heads = eff_heads
-                    self.w_beta = init_lerp_gate_linear(self.dim, vec_heads=self.vec_heads)
-                    self.register_parameter("theta_lambda", None)
-                else:
-                    self.vec_heads = 0
-                    self.theta_lambda = nn.Parameter(init_multiscale_lambda_logits(self.dim, 0.25, 0.95))
-                    self.w_beta = None
+                self.theta_lambda = nn.Parameter(init_multiscale_lambda_logits(self.dim, 0.25, 0.95))
             else:
-                self.vec_heads = 0
                 self.register_parameter("theta_lambda", None)
-                self.w_beta = None
         else:
             self.n_sub = 0
             self.n_write_blocks = 0
-            self.vec_heads = 0
-            for pname in ("q_2d", "g_read", "g_v", "g_h", "w_write", "theta_lambda"):
+            for pname in ("q_2d", "g_read", "g_v", "g_h", "w_write", "theta_lambda", "r_a", "r_b", "s_b", "phi_gain"):
                 self.register_parameter(pname, None)
-            self.w_beta = None
 
     def count_added_params(self) -> int:
-        if not self.is_attnres:
+        if self.mode == "std":
             return 0
         return int(sum(p.numel() for n, p in self.named_parameters() if not n.startswith("base.")))
 
@@ -194,17 +185,15 @@ class AttnRes2DDense(nn.Module):
             {"params": base_decay, "lr": lr_base, "weight_decay": weight_decay, "group_name": "base_decay"},
             {"params": base_nodecay, "lr": lr_base, "weight_decay": 0.0, "group_name": "base_nodecay"},
         ]
-        if self.is_attnres:
-            query_ps = [self.q_2d]
-            if self.w_beta is not None:
-                query_ps.append(self.w_beta.weight)
-            groups.append({"params": query_ps, "lr": lr_query, "weight_decay": 0.0, "group_name": "attnres_q"})
+        if self.is_orig_tr:
+            groups.append({"params": [self.phi_gain], "lr": lr_query, "weight_decay": 0.0, "group_name": "phi_gain"})
+            groups.append({"params": [self.r_a, self.r_b, self.s_b], "lr": lr_scalar, "weight_decay": 0.0, "group_name": "tr_scalars"})
+        elif self.is_attnres:
+            groups.append({"params": [self.q_2d], "lr": lr_query, "weight_decay": 0.0, "group_name": "attnres_q"})
             scalar_ps = [
                 p for p in (self.g_read, self.g_v, self.g_h, self.w_write, self.theta_lambda)
                 if p is not None
             ]
-            if self.w_beta is not None and self.w_beta.bias is not None:
-                scalar_ps.append(self.w_beta.bias)
             if scalar_ps:
                 groups.append({
                     "params": scalar_ps,
@@ -283,14 +272,6 @@ class AttnRes2DDense(nn.Module):
         else:
             write_signal = h_lout.float() - h_emb.float()
 
-        if self.use_lerp_write and self.w_beta is not None:
-            if is_step:
-                return update_lerp_carry_step(h_prev, write_signal, self.w_beta, self.vec_heads, eps=self.eps)
-            return update_lerp_carry_parallel(
-                write_signal, self.w_beta, self.vec_heads,
-                doc_start_mask=doc_start_mask, eps=self.eps, out_dtype=h_lout.dtype,
-            )
-
         assert self.theta_lambda is not None
         return update_contractive_carry(h_prev, write_signal, self.theta_lambda, eps=self.eps)
 
@@ -332,6 +313,53 @@ class AttnRes2DDense(nn.Module):
         y2 = layer.mlp(h2)
         return a + y2
 
+    def _phi_orig_tr(self, z: torch.Tensor) -> torch.Tensor:
+        assert self.phi_gain is not None
+        zf = z.float()
+        rstd = torch.rsqrt(zf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (zf * rstd * self.phi_gain).to(z.dtype)
+
+    def _run_layer_orig_tr(
+        self,
+        layer_idx: int,
+        a: torch.Tensor,
+        db: torch.Tensor,
+        b0: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        attention_mask: torch.Tensor | None,
+        position_ids: torch.LongTensor | None,
+        past_key_values: Any = None,
+        use_cache: bool = False,
+        **attn_kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.r_a is not None and self.r_b is not None and self.s_b is not None
+        layer = self.base.model.layers[layer_idx]
+        m_att = 2 * layer_idx
+        m_mlp = m_att + 1
+        write_b = layer_idx < self.l_out
+
+        u1 = self.r_a[m_att].to(a.dtype) * a + self.r_b[m_att].to(a.dtype) * (b0 + db)
+        h1 = layer.input_layernorm(u1)
+        sa_kwargs: dict[str, Any] = dict(
+            hidden_states=h1, attention_mask=attention_mask, position_ids=position_ids,
+            past_key_values=past_key_values, use_cache=use_cache, **attn_kwargs,
+        )
+        if position_embeddings is not None:
+            sa_kwargs["position_embeddings"] = position_embeddings
+        attn_out = layer.self_attn(**sa_kwargs)
+        y1 = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+        a = a + y1
+        if write_b:
+            db = db + self.s_b[m_att].to(a.dtype) * y1
+
+        u2 = self.r_a[m_mlp].to(a.dtype) * a + self.r_b[m_mlp].to(a.dtype) * (b0 + db)
+        h2 = layer.post_attention_layernorm(u2)
+        y2 = layer.mlp(h2)
+        a = a + y2
+        if write_b:
+            db = db + self.s_b[m_mlp].to(a.dtype) * y2
+        return a, db
+
     def _run_pass(
         self,
         h_emb: torch.Tensor,
@@ -346,7 +374,7 @@ class AttnRes2DDense(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run layers `0 .. stop_layer - 1`. Returns `(h_out, carry_next_unshifted)`."""
         a = h_emb
-        if not self.is_attnres:
+        if self.mode == "std":
             for l_idx in range(stop_layer):
                 layer = self.base.model.layers[l_idx]
                 if use_ckpt and torch.is_grad_enabled():
@@ -370,6 +398,27 @@ class AttnRes2DDense(nn.Module):
                         **attn_kwargs,
                     )
             return a, None
+
+        if self.is_orig_tr:
+            assert h_carry is not None
+            db = torch.zeros_like(a)
+            h_next_tr: torch.Tensor | None = None
+            for l_idx in range(stop_layer):
+                if use_ckpt and torch.is_grad_enabled():
+                    a, db = checkpoint(
+                        lambda _a, _db, _b0, _li=l_idx: self._run_layer_orig_tr(
+                            _li, _a, _db, _b0, position_embeddings, attention_mask, position_ids, **attn_kwargs
+                        ),
+                        a, db, h_carry,
+                        use_reentrant=False,
+                    )
+                else:
+                    a, db = self._run_layer_orig_tr(
+                        l_idx, a, db, h_carry, position_embeddings, attention_mask, position_ids, **attn_kwargs
+                    )
+                if (l_idx + 1) == self.l_out:
+                    h_next_tr = self._phi_orig_tr(h_carry + db)
+            return a, h_next_tr
 
         if self.has_carry:
             assert h_carry is not None
@@ -555,7 +604,7 @@ class AttnRes2DDense(nn.Module):
             h = self.base.model.embed_tokens(tok)
             pos_emb = self._prepare_pos_emb(h, pos)
 
-            if not self.is_attnres:
+            if self.mode == "std":
                 a = h
                 for l_idx in range(self.n_layers):
                     l_kw: dict[str, Any] = dict(
@@ -565,6 +614,22 @@ class AttnRes2DDense(nn.Module):
                         l_kw["position_embeddings"] = pos_emb
                     lo = self.base.model.layers[l_idx](a, **l_kw)
                     a = lo[0] if isinstance(lo, tuple) else lo
+                all_logits.append(self.base.lm_head(self.base.model.norm(a)))
+                continue
+
+            if self.is_orig_tr:
+                cur_carry = torch.zeros_like(h_carry) if carry_cut else h_carry
+                a = h
+                db = torch.zeros_like(h)
+                h_next_tr = cur_carry
+                for l_idx in range(self.n_layers):
+                    a, db = self._run_layer_orig_tr(
+                        l_idx, a, db, cur_carry, pos_emb,
+                        attention_mask=None, position_ids=pos, past_key_values=cache, use_cache=True,
+                    )
+                    if (l_idx + 1) == self.l_out and (not carry_cut):
+                        h_next_tr = self._phi_orig_tr(cur_carry + db)
+                h_carry = h_next_tr
                 all_logits.append(self.base.lm_head(self.base.model.norm(a)))
                 continue
 
@@ -604,9 +669,18 @@ class AttnRes2DDense(nn.Module):
         return torch.cat(all_logits, dim=1)
 
     def collect_telemetry(self) -> dict[str, Any]:
-        """Collect lightweight mechanistic diagnostics (gates, write depth, λ / β distribution)."""
-        if not self.is_attnres:
+        """Collect lightweight mechanistic diagnostics (gates, write depth, lambda distribution)."""
+        if self.mode == "std":
             return {}
+        if self.is_orig_tr:
+            assert self.r_a is not None and self.r_b is not None and self.s_b is not None and self.phi_gain is not None
+            return {
+                "l_out": self.l_out,
+                "r_a_mean": round(float(self.r_a.detach().float().mean().item()), 4),
+                "r_b_abs_mean": round(float(self.r_b.detach().float().abs().mean().item()), 4),
+                "s_b_mean": round(float(self.s_b.detach().float().mean().item()), 4),
+                "phi_gain_rms": round(float(self.phi_gain.detach().float().pow(2).mean().sqrt().item()), 5),
+            }
         tel: dict[str, Any] = {
             "l_out": self.l_out,
             "q_2d_rms": round(float(self.q_2d.detach().float().pow(2).mean().sqrt().item()), 5),
@@ -630,13 +704,6 @@ class AttnRes2DDense(nn.Module):
             lam = torch.sigmoid(self.theta_lambda.detach().float().cpu())
             tel["lambda_mean"] = round(float(lam.mean().item()), 4)
             tel["lambda_p10_p90"] = [round(float(lam.quantile(0.1).item()), 4), round(float(lam.quantile(0.9).item()), 4)]
-        if self.w_beta is not None:
-            beta_b = torch.sigmoid(self.w_beta.bias.detach().float().cpu())
-            retain_b = 1.0 - beta_b
-            tel["retain_bias_mean"] = round(float(retain_b.mean().item()), 4)
-            tel["retain_bias_p10_p90"] = [round(float(retain_b.quantile(0.1).item()), 4), round(float(retain_b.quantile(0.9).item()), 4)]
-            tel["beta_bias_mean"] = round(float(beta_b.mean().item()), 4)
-            tel["w_beta_rms"] = round(float(self.w_beta.weight.detach().float().pow(2).mean().sqrt().item()), 5)
         return tel
 
     def extra_state_dict(self) -> dict[str, torch.Tensor]:
@@ -647,7 +714,6 @@ class AttnRes2DDense(nn.Module):
             {
                 "mode": self.mode,
                 "l_out": self.l_out,
-                "vec_heads": self.vec_heads,
                 "step": step,
                 "attnres_2d_state": self.extra_state_dict(),
             },

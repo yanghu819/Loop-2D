@@ -10,8 +10,8 @@ and bundles `attnres_2d_extra.pt` so `vllm serve <out_dir>` activates `2D-AttnRe
 Example:
     python scripts/export_vllm_nvfp4.py \
         --base-nvfp4 /path/to/TML-d24-varloop-research \
-        --hf-dir /path/to/moe_p2_lerp/ckpt_final \
-        --out-dir /path/to/moe_p2_lerp_nvfp4
+        --hf-dir /path/to/loop2d_p2/ckpt_final \
+        --out-dir /path/to/loop2d_p2_nvfp4
 """
 from __future__ import annotations
 

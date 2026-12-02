@@ -81,7 +81,7 @@ def run_op_and_numerics_gates(rba_dir: Path, out_dir: Path) -> dict:
         loop_num_passes=2, loop_gate_rank=16, eos_token_id=499, pad_token_id=498,
     )
     import loop2d.looped_moe as lm_mod
-    m_ring = AttnRes2DLoopedMoE(cfg, mode="attnres_2d_pure", attn_backend="flex")
+    m_ring = AttnRes2DLoopedMoE(cfg, mode="attnres_2d_grid", attn_backend="flex")
     with torch.no_grad():
         for n, p in m_ring.named_parameters():
             if not n.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
@@ -326,7 +326,7 @@ from loop2d.looped_moe import AttnRes2DLoopedMoE, Inkling2Cache, _LoopedMoECUDAG
 dev = torch.device("cuda:0")
 torch.cuda.set_device(dev)
 model = AttnRes2DLoopedMoE.from_bf16_dir(
-    Path({ckpt!r}), mode="attnres_2d_pure", loop_num_passes=2,
+    Path({ckpt!r}), mode="attnres_2d_grid", loop_num_passes=2,
     grad_checkpoint=False, attn_backend="flex", dtype=torch.bfloat16, device=dev,
 ).eval()
 

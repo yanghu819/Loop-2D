@@ -24,7 +24,6 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from loop2d.dense_qwen3 import AttnRes2DDense
 from loop2d.looped_moe import AttnRes2DLoopedMoE, Inkling2Config, generate_batch_looped_moe
-from loop2d.pool import exact_parallel_vector_scan
 
 
 def make_tiny_qwen3(seed: int = 0) -> Qwen3ForCausalLM:
@@ -111,7 +110,7 @@ def _run_dense_modes(device: torch.device) -> None:
 
         # 1. Step-0 exact 0.00e+00 bit-identity
         with torch.no_grad():
-            k_test = 3 if m.use_lerp_write else (4 if m.has_carry else 1)
+            k_test = 4 if m.has_carry else 1
             logits_0 = m.forward_multipass(ids, passes=k_test, backprop_last=1, doc_start_mask=doc)["logits"]
             max_diff_0 = float((logits_0 - ref_logits).abs().max().item())
             seq_0 = m.forward_exact_sequential(ids[:1])
@@ -203,13 +202,13 @@ def _run_moe_modes(device: torch.device) -> None:
         ref_logits = std_m.forward_multipass(ids, passes=1, doc_start_mask=doc)["logits"]
         ref_seq = std_m.forward_exact_sequential(ids[:1])
 
-    for mode in ("attnres_2d", "attnres_2d_lerp", "attnres_2d_pure", "attnres_2d_pure_lerp", "attnres_2d_grid"):
+    for mode in ("attnres_2d", "attnres_2d_grid", "attnres_2d_minimal", "loop_2d"):
         m = AttnRes2DLoopedMoE(cfg, mode=mode, grad_checkpoint=True, attn_backend="eager").to(device)
         m.load_state_dict(std_m.state_dict(), strict=False)
         m.eval()
 
         # 1. Step-0 exact 0.00e+00 bit-identity
-        k_test = 3 if m.use_lerp_write else 4
+        k_test = 4
         with torch.no_grad():
             l0 = m.forward_multipass(ids, passes=k_test, backprop_last=1, doc_start_mask=doc)["logits"]
             d0 = float((l0 - ref_logits).abs().max().item())
@@ -283,29 +282,11 @@ def _run_moe_modes(device: torch.device) -> None:
         )
 
 
-def test_lout_depth_sweep_and_multichunk_scan() -> None:
-    torch.manual_seed(77)
-    B, T, H, Dv = 2, 45, 4, 8
-    log_a = -torch.rand(B, T, H) * 0.8
-    b_in = torch.randn(B, T, H, Dv)
-    doc = torch.zeros(B, T, dtype=torch.bool)
-    doc[:, 0] = True
-    doc[0, 17] = True
-    doc[1, 29] = True
-    ref = torch.zeros(B, T, H, Dv, dtype=torch.float64)
-    cur = torch.zeros(B, H, Dv, dtype=torch.float64)
-    for t in range(T):
-        cur = cur.masked_fill(doc[:, t, None, None], 0.0)
-        cur = torch.exp(log_a[:, t].double()).unsqueeze(-1) * cur + b_in[:, t].double()
-        ref[:, t] = cur
-    for cs in (16, 128):
-        out = exact_parallel_vector_scan(log_a, b_in, doc_start_mask=doc, chunk_size=cs)
-        assert float((out.double() - ref).abs().max().item()) < 1e-4
-
+def test_lout_depth_sweep() -> None:
     base_ref = make_tiny_qwen3(seed=19)
     ids = torch.randint(1, 100, (1, 7))
     for l_out in (3, 6, 9, 12):
-        m = AttnRes2DDense(copy.deepcopy(base_ref), mode="attnres_2d_lerp_simple", l_out=l_out).eval()
+        m = AttnRes2DDense(copy.deepcopy(base_ref), mode="attnres_2d", l_out=l_out).eval()
         with torch.no_grad():
             for name, p in m.named_parameters():
                 if not name.startswith("base."):
@@ -315,28 +296,35 @@ def test_lout_depth_sweep_and_multichunk_scan() -> None:
             assert float((l_par - l_seq).abs().max().item()) < 1e-4, f"l_out={l_out} parity failed!"
 
 
-def test_pure_grid_param_counts_elastic_and_vllm_adapt() -> None:
+def test_grid_param_counts_and_vllm_adapt() -> None:
     from loop2d.vllm_plugin import _adapt_extra_state_for_passes
 
-    # 1. Exact production 26.4B MoE parameter counts across all modes (meta device -> 0 RAM)
+    # 1. Exact production 26.4B MoE parameter counts across unified Loop-2D modes (meta device -> 0 RAM)
     expected_counts = [
-        ("attnres_2d", 1, 2448),
-        ("attnres_2d", 2, 2520),
-        ("attnres_2d_pure", 1, 2352),
-        ("attnres_2d_pure", 2, 2424),
-        ("attnres_2d_pure", 3, 2496),
-        ("attnres_2d_pure_lerp", 1, 36928),
-        ("attnres_2d_pure_lerp", 2, 37000),
-        ("attnres_2d_grid", 3, 7104),
+        ("attnres_2d", 1, {}, 2448),
+        ("attnres_2d", 2, {}, 2520),
+        ("attnres_2d_grid", 2, {}, 4728),
+        ("attnres_2d_grid", 3, {}, 7104),
+        ("attnres_2d_minimal", 1, {"core_att_only": True, "keep_ws": True}, 60),
+        ("attnres_2d_minimal", 1, {"core_att_only": False, "keep_ws": True}, 72),
+        ("attnres_2d_minimal", 1, {"core_att_only": True, "keep_ws": False}, 12),
+        ("attnres_2d_minimal", 2, {"core_att_only": True, "keep_ws": False}, 24),
+        ("attnres_2d_minimal", 3, {"core_att_only": True, "keep_ws": False}, 36),
+        ("loop_2d", 1, {}, 2448),
+        ("loop_2d", 2, {}, 2520),
+        ("loop_2d", 3, {}, 7104),
     ]
-    for mode, lp, exp in expected_counts:
+    for mode, lp, kw, exp in expected_counts:
         prod_cfg = Inkling2Config(loop_num_passes=lp)
         with torch.device("meta"):
-            pm = AttnRes2DLoopedMoE(prod_cfg, mode=mode)
+            pm = AttnRes2DLoopedMoE(prod_cfg, mode=mode, **kw)
         got = pm.count_added_params()
-        assert got == exp, f"Production param count mismatch ({mode}, P={lp}): got {got}, expected {exp}"
+        assert got == exp, f"Production param count mismatch ({mode}, P={lp}, {kw}): got {got}, expected {exp}"
+    ex_min = AttnRes2DLoopedMoE(make_tiny_moe_cfg(loop_passes=3), mode="attnres_2d_minimal", core_att_only=True, attn_backend="eager")
+    exported = ex_min.export_extra_state_dict({"g_h_core_att": ex_min.g_h_core_att.detach()})
+    assert exported["theta_lambda"].shape == (64,) and exported["g_h_core_att"].shape == (6, 3)
 
-    # 2. Elastic active_loop_passes (P = 1..4 on a single P=3 checkpoint without weight reload)
+    # 2. Dynamic active_loop_passes (P = 1..4) without weight reload
     tiny_cfg = Inkling2Config(
         vocab_size=96, unpadded_vocab_size=90, hidden_size=48, num_hidden_layers=8,
         num_attention_heads=4, num_key_value_heads=2, head_dim=12,
@@ -346,18 +334,18 @@ def test_pure_grid_param_counts_elastic_and_vllm_adapt() -> None:
         loop_layer_index_start=2, loop_layer_index_end=6, loop_num_passes=3, loop_gate_rank=8,
         eos_token_id=1, pad_token_id=0,
     )
-    m_omni = AttnRes2DLoopedMoE(tiny_cfg, mode="attnres_2d_pure_lerp", vec_heads=4, attn_backend="eager").eval()
-    init_random_moe(m_omni, seed=303)
+    m_grid = AttnRes2DLoopedMoE(tiny_cfg, mode="attnres_2d_grid", attn_backend="eager").eval()
+    init_random_moe(m_grid, seed=303)
     with torch.no_grad():
-        for n, p in m_omni.named_parameters():
+        for n, p in m_grid.named_parameters():
             if n.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
                 p.add_(torch.randn_like(p) * 0.1)
         ids = torch.randint(2, 80, (1, 6))
         for p_eval in (1, 2, 3, 4):
-            out = m_omni.forward_multipass(ids, passes=3, backprop_last=1, active_loop_passes=p_eval)["logits"]
+            out = m_grid.forward_multipass(ids, passes=3, backprop_last=1, active_loop_passes=p_eval)["logits"]
             assert out.shape == (1, 6, 90) and torch.isfinite(out).all()
 
-    # 3. vLLM extra-state pass adaptation across P = 1..4 for both Pure 1xD and 2D-Grid
+    # 3. vLLM extra-state pass adaptation across P = 1..4
     raw_grid = {
         "g_h_core_att": torch.randn(12, 3),
         "g_h_core_mlp": torch.randn(12, 3),
@@ -383,8 +371,8 @@ def test_moe_modes() -> None:
 def main() -> None:
     torch.set_num_threads(min(4, torch.get_num_threads()))
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    test_pure_grid_param_counts_elastic_and_vllm_adapt()
-    test_lout_depth_sweep_and_multichunk_scan()
+    test_grid_param_counts_and_vllm_adapt()
+    test_lout_depth_sweep()
     _run_dense_modes(dev)
     _run_moe_modes(dev)
     print("ALL 2D-ATTNRES ABLATION & UPGRADE TESTS PASSED!")

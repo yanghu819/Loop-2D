@@ -11,7 +11,7 @@ Modes:
   - `--stock`: Run untouched Official Day-0 `vLLM` (`LOOP2D_DISABLE=1`).
   - `--zero-gate-smoke`: Verify that `loop2d.vllm_plugin` with zero-initialized gates
     produces identical greedy rollout tokens to untouched `Stock` Day-0 `vLLM`.
-  - `--pure-1d-smoke` / `--grid-smoke`: Benchmark active `Pure 1×D` or `2D-Grid` extra states.
+  - `--grid-smoke`: Benchmark active pass-aligned `attnres_2d_grid` extra states (`P >= 1`).
 """
 from __future__ import annotations
 
@@ -54,25 +54,6 @@ def _make_zero_extra(out_path: Path, num_passes: int = 2, dim: int = 2304) -> Pa
     if num_passes > 1:
         st["g_h_msg_pool"] = torch.zeros(12, num_passes - 1, 4, dtype=torch.float32)
     torch.save({"mode": "attnres_2d", "loop_num_passes": num_passes, "attnres_2d_state": st}, out_path)
-    return out_path
-
-
-def _make_pure1d_extra(out_path: Path, num_passes: int = 1, dim: int = 2304, gate_val: float = 0.25) -> Path:
-    """Create an active (non-zero gate) Pure 1xD `attnres_2d_pure` checkpoint (`has_ws=False`, 1xD H_{t-1} only)."""
-    lams = torch.linspace(0.25, 0.95, dim, dtype=torch.float32)
-    st = {
-        "g_h_pre_att": torch.full((5,), gate_val * 0.2, dtype=torch.float32),
-        "g_h_pre_mlp": torch.full((6,), gate_val * 0.2, dtype=torch.float32),
-        "g_h_core_att": torch.full((12, num_passes), gate_val, dtype=torch.float32),
-        "g_h_core_mlp": torch.full((12, num_passes), gate_val * 0.5, dtype=torch.float32),
-        "g_h_post_att": torch.full((6,), 0.01, dtype=torch.float32),
-        "g_h_post_mlp": torch.full((6,), 0.01, dtype=torch.float32),
-        "g_h_final": torch.tensor(0.01, dtype=torch.float32),
-        "theta_lambda": torch.log(lams / (1.0 - lams)),
-    }
-    if num_passes > 1:
-        st["g_h_msg_pool"] = torch.full((12, num_passes - 1, 4), gate_val * 0.4, dtype=torch.float32)
-    torch.save({"mode": "attnres_2d_pure", "loop_num_passes": num_passes, "attnres_2d_state": st}, out_path)
     return out_path
 
 
@@ -125,9 +106,9 @@ def main() -> None:
     ap.add_argument("--stock", action="store_true", help="Disable 2D-AttnRes plugin (pure Stock vLLM)")
     ap.add_argument("--extra-path", type=Path, default=None, help="Explicit attnres_2d_extra.pt path")
     ap.add_argument("--zero-gate-smoke", action="store_true", help="Create & load zero-gate attnres_2d_extra.pt for parity check")
-    ap.add_argument("--pure-1d-smoke", action="store_true", help="Benchmark active Pure 1xD 2D-AttnRes (has_ws=False, 1xD H_{t-1} only)")
     ap.add_argument("--grid-smoke", action="store_true", help="Benchmark active P-track 2D-Grid (attnres_2d_grid, has_ws=False)")
     ap.add_argument("--skip-ws", action="store_true", help="Set LOOP2D_SKIP_WS=1 to drop Pass-0 ws_state on an existing checkpoint")
+    ap.add_argument("--prefill-passes", type=int, default=None, help="Override LOOP2D_PREFILL_PASSES (default: 2 with ws_state, 1 without)")
     ap.add_argument("--spec-dspark", action="store_true", help="Enable DSpark MTP speculative decoding")
     ap.add_argument("--num-spec-tokens", type=int, default=5)
     ap.add_argument("--decode-lens", type=str, default="512,2048,4096")
@@ -142,6 +123,10 @@ def main() -> None:
 
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     os.environ["TMPDIR"] = "/tmp"
+    if args.prefill_passes is not None:
+        os.environ["LOOP2D_PREFILL_PASSES"] = str(args.prefill_passes)
+    else:
+        os.environ.pop("LOOP2D_PREFILL_PASSES", None)
     if args.stock:
         os.environ["LOOP2D_DISABLE"] = "1"
         os.environ.pop("LOOP2D_EXTRA_PATH", None)
@@ -155,9 +140,6 @@ def main() -> None:
         if args.zero_gate_smoke:
             zp = _make_zero_extra(work_dir / "zero_extra.pt", num_passes=args.num_passes)
             os.environ["LOOP2D_EXTRA_PATH"] = str(zp)
-        elif args.pure_1d_smoke:
-            pp = _make_pure1d_extra(work_dir / "pure1d_extra.pt", num_passes=args.num_passes)
-            os.environ["LOOP2D_EXTRA_PATH"] = str(pp)
         elif args.grid_smoke:
             gp = _make_grid_extra(work_dir / "grid_extra.pt", num_passes=args.num_passes)
             os.environ["LOOP2D_EXTRA_PATH"] = str(gp)

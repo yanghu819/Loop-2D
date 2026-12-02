@@ -440,8 +440,7 @@ def main() -> None:
         if det_mode not in AttnRes2DDense.VALID_MODES:
             raise ValueError(f"Unsupported checkpoint mode={det_mode!r}; expected one of {AttnRes2DDense.VALID_MODES}")
         det_l_out = blob.get("l_out", None)
-        det_vheads = int(blob.get("vec_heads") or 16)
-        model = AttnRes2DDense(base, mode=det_mode, l_out=det_l_out, vec_heads=det_vheads).to(device).eval()
+        model = AttnRes2DDense(base, mode=det_mode, l_out=det_l_out).to(device).eval()
         model.load_extra(args.ckpt, map_location="cpu")
     else:
         model = AttnRes2DDense(base, mode="std").to(device).eval()

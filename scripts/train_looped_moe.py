@@ -1,7 +1,7 @@
 """Single-Root FSDP2 Trainer for 26.4B Looped MoE (`TML-d24-varloop`) + Unified 2D-AttnRes.
 
 Architecture highlights:
-  - Only 2,448 added scalars (9.8 KB fp32 at P=1; 2,520 = 10.1 KB at P=2), +0 B KV cache.
+  - Only 2,448 added scalars at P=1 (9.8 KB fp32), 2,520 at P=2 (10.1 KB), 7,104 at P=3 (28.4 KB), +0 B KV cache.
   - 100% standard AdamW optimization (zero custom optimizers, zero extra matrices).
   - Zero-CPU-RAM meta-init -> checkpoint_wrapper inside fully_shard -> single-root FSDP2.
   - Checkpointed ChunkedSoftcapLMHead computes 200k-vocab softcap=30 CE in ~0.8 GB VRAM.
@@ -73,15 +73,54 @@ class ChunkedSoftcapLMHead(nn.Module):
         self.softcap = softcap
         self.chunk_size = chunk_size
 
-    def forward(self, h_final: torch.Tensor, labels: torch.LongTensor) -> tuple[torch.Tensor, int]:
+    def forward(
+        self,
+        h_final: torch.Tensor,
+        labels: torch.LongTensor,
+        h_teacher: torch.Tensor | None = None,
+        kl_alpha: float = 0.0,
+        kl_temp: float = 1.5,
+        teacher_lm_head: nn.Module | None = None,
+    ) -> tuple[torch.Tensor, int]:
         h_flat = h_final[:, :-1, :].reshape(-1, h_final.shape[-1])
         y_flat = labels[:, 1:].reshape(-1)
         valid = y_flat != -100
         n_valid = int(valid.sum().item())
         if n_valid == 0:
             return h_flat.sum() * 0.0, 0
-        h_v, y_v = h_flat[valid], y_flat[valid]
         w, sc = self.weight, self.softcap
+
+        if h_teacher is not None and kl_alpha > 0.0:
+            ht_flat = h_teacher[:, :-1, :].reshape(-1, h_teacher.shape[-1])
+            hs_v, ht_v, y_v = h_flat[valid], ht_flat[valid].detach(), y_flat[valid]
+            inv_t = 1.0 / float(kl_temp)
+            t_sq = float(kl_temp) * float(kl_temp)
+            d_chunk = max(256, self.chunk_size // 2)
+
+            def _ce_kl_chunk(hcs: torch.Tensor, hct: torch.Tensor, yc: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    raw_lt = teacher_lm_head(hct) if teacher_lm_head is not None else F.linear(hct, weight)
+                    lt = _softcap(raw_lt.float(), sc)
+                    pt = F.softmax(lt * inv_t, dim=-1)
+                ls = _softcap(F.linear(hcs, weight).float(), sc)
+                ce = F.cross_entropy(ls, yc, reduction="sum")
+                log_ps = F.log_softmax(ls * inv_t, dim=-1)
+                kl = F.kl_div(log_ps, pt, reduction="sum") * t_sq
+                return (1.0 - kl_alpha) * ce + kl_alpha * kl
+
+            loss_sum = hs_v.new_zeros((), dtype=torch.float32)
+            use_ckpt = torch.is_grad_enabled()
+            for c0 in range(0, n_valid, d_chunk):
+                hcs = hs_v[c0 : c0 + d_chunk]
+                hct = ht_v[c0 : c0 + d_chunk]
+                yc = y_v[c0 : c0 + d_chunk]
+                if use_ckpt:
+                    loss_sum = loss_sum + checkpoint(_ce_kl_chunk, hcs, hct, yc, w, use_reentrant=False)
+                else:
+                    loss_sum = loss_sum + _ce_kl_chunk(hcs, hct, yc, w)
+            return loss_sum / float(n_valid), n_valid
+
+        h_v, y_v = h_flat[valid], y_flat[valid]
 
         def _ce_chunk(hc: torch.Tensor, yc: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             return F.cross_entropy(_softcap(F.linear(hc, weight).float(), sc), yc, reduction="sum")
@@ -95,6 +134,32 @@ class ChunkedSoftcapLMHead(nn.Module):
             else:
                 loss_sum = loss_sum + _ce_chunk(hc, yc, w)
         return loss_sum / float(n_valid), n_valid
+
+
+class TeacherFSDPWrapper(nn.Module):
+    def __init__(self, m: AttnRes2DLoopedMoE, jacobi_passes: int = 1):
+        super().__init__()
+        self.m = m
+        self.jacobi_passes = max(1, int(jacobi_passes))
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        doc_start_mask: torch.Tensor | None,
+        active_loop_passes: int,
+        return_core_delta: bool,
+    ) -> dict[str, torch.Tensor]:
+        is_std = self.m.mode == "std"
+        return self.m.forward_multipass(
+            input_ids,
+            passes=1 if is_std else self.jacobi_passes,
+            backprop_last=0 if is_std else 1,
+            doc_start_mask=doc_start_mask,
+            return_hidden=True,
+            active_loop_passes=active_loop_passes,
+            return_core_delta=return_core_delta,
+            force_no_carry=is_std,
+        )
 
 
 class LoopedMoEFSDPWrapper(nn.Module):
@@ -111,7 +176,58 @@ class LoopedMoEFSDPWrapper(nn.Module):
         passes: int = 4,
         backprop_last: int = 2,
         active_loop_passes: int | None = None,
+        distill_teacher_passes: int = 0,
+        distill_kl_alpha: float = 0.5,
+        distill_kl_temp: float = 1.5,
+        distill_hid_beta: float = 0.5,
+        teacher_model: TeacherFSDPWrapper | None = None,
     ) -> tuple[torch.Tensor, int]:
+        if distill_teacher_passes > 0 and torch.is_grad_enabled():
+            t_lm_head = teacher_model.m.lm_head if teacher_model is not None else None
+            need_cd = distill_hid_beta > 0.0
+            with torch.no_grad():
+                if teacher_model is not None:
+                    t_out = teacher_model(input_ids, doc_start_mask, distill_teacher_passes, need_cd)
+                else:
+                    t_out = self.m.forward_multipass(
+                        input_ids,
+                        passes=1,
+                        backprop_last=0,
+                        doc_start_mask=doc_start_mask,
+                        return_hidden=True,
+                        active_loop_passes=distill_teacher_passes,
+                        return_core_delta=need_cd,
+                        force_no_carry=True,
+                    )
+                h_teach = t_out["hidden"].detach()
+                u_teach = t_out["core_delta"].detach() if need_cd else None
+
+            s_out = self.m.forward_multipass(
+                input_ids,
+                passes=passes,
+                backprop_last=backprop_last,
+                doc_start_mask=doc_start_mask,
+                return_hidden=True,
+                active_loop_passes=active_loop_passes,
+                return_core_delta=need_cd,
+            )
+            tok_loss, n_valid = self.m.lm_head(
+                s_out["hidden"],
+                labels,
+                h_teacher=h_teach,
+                kl_alpha=distill_kl_alpha,
+                kl_temp=distill_kl_temp,
+                teacher_lm_head=t_lm_head,
+            )
+            if need_cd and n_valid > 0 and u_teach is not None and "core_delta" in s_out:
+                valid = (labels[:, 1:] != -100).reshape(-1)
+                d = h_teach.shape[-1]
+                us_v = F.normalize(s_out["core_delta"][:, :-1, :].reshape(-1, d)[valid].float(), p=2, dim=-1, eps=1e-6)
+                ut_v = F.normalize(u_teach[:, :-1, :].reshape(-1, d)[valid].float(), p=2, dim=-1, eps=1e-6)
+                hid_loss = (1.0 - (us_v * ut_v).sum(dim=-1)).mean()
+                tok_loss = tok_loss + float(distill_hid_beta) * hid_loss
+            return tok_loss, n_valid
+
         h = self.m.forward_multipass(
             input_ids, passes=passes, backprop_last=backprop_last,
             doc_start_mask=doc_start_mask, return_hidden=True,
@@ -176,16 +292,21 @@ def save_fsdp_bf16_checkpoint(
             return
         ckpt_dir = out_dir / f"ckpt_{tag}"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        extra_state = {
+        raw_extra = {
             wrapped_to_clean_key(raw_k): p.detach().float().cpu().contiguous()
             for raw_k, p in wrap.named_parameters()
             if wrapped_to_clean_key(raw_k).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
         }
+        extra_state = wrap.m.export_extra_state_dict(raw_extra)
         torch.save(
             {
                 "mode": wrap.m.mode,
                 "loop_num_passes": wrap.m.loop_passes,
-                "vec_heads": wrap.m.vec_heads,
+                "core_att_only": wrap.m.core_att_only,
+                "keep_ws": wrap.m.keep_ws,
+                "fixed_lambda": wrap.m.fixed_lambda,
+                "const_lambda": wrap.m.const_lambda,
+                "trainable_added_params": wrap.m.count_added_params(),
                 "step": step,
                 "backbone_frozen": True,
                 "attnres_2d_state": extra_state,
@@ -208,73 +329,79 @@ def save_fsdp_bf16_checkpoint(
             shutil.copytree(src_ckpt_dir / "tiktoken", ckpt_dir / "tiktoken")
         return
 
+    torch.cuda.empty_cache()
     opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
     full_sd = get_model_state_dict(wrap, options=opts)
+    if is_main(rank):
+        ckpt_dir = out_dir / f"ckpt_{tag}"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        extra_state: dict[str, torch.Tensor] = {}
+        fp32_sub = (
+            "e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution",
+            "post_mlp_convolution", "sconv.conv1d", "attention_input", "mlp_input",
+            "final_input", "message_input", "message_gate_proj", "forget_gate_proj",
+        )
+        key_pairs = sorted((wrapped_to_clean_key(rk), rk) for rk in list(full_sd.keys()))
+        max_bytes = int(4.5 * (1024 ** 3))
+        shard_plans: list[list[tuple[str, str]]] = []
+        cur_plan: list[tuple[str, str]] = []
+        cur_b, tot_b = 0, 0
+        for k, rk in key_pairs:
+            v = full_sd[rk]
+            if k.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
+                extra_state[k] = full_sd.pop(rk).detach().float().cpu().contiguous()
+                continue
+            dt_bytes = 4 if any(s in k for s in fp32_sub) else 2
+            nb = v.numel() * dt_bytes
+            tot_b += nb
+            if cur_plan and cur_b + nb > max_bytes:
+                shard_plans.append(cur_plan)
+                cur_plan, cur_b = [], 0
+            cur_plan.append((k, rk))
+            cur_b += nb
+        if cur_plan:
+            shard_plans.append(cur_plan)
+
+        wmap: dict[str, str] = {}
+        n_shards = len(shard_plans)
+        for idx, plan in enumerate(shard_plans, start=1):
+            fn = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
+            sd: dict[str, torch.Tensor] = {}
+            for k, rk in plan:
+                v = full_sd.pop(rk)
+                sd[k] = (v.detach().float() if any(s in k for s in fp32_sub) else v.detach().to(torch.bfloat16)).cpu().contiguous()
+                wmap[k] = fn
+            save_file(sd, str(ckpt_dir / fn))
+            del sd
+        del full_sd
+        (ckpt_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {"total_size": tot_b}, "weight_map": wmap}, indent=2)
+        )
+        torch.save(
+            {
+                "mode": wrap.m.mode,
+                "loop_num_passes": wrap.m.loop_passes,
+                "core_att_only": wrap.m.core_att_only,
+                "keep_ws": wrap.m.keep_ws,
+                "fixed_lambda": wrap.m.fixed_lambda,
+                "const_lambda": wrap.m.const_lambda,
+                "trainable_added_params": wrap.m.count_added_params(),
+                "step": step,
+                "attnres_2d_state": wrap.m.export_extra_state_dict(extra_state),
+            },
+            ckpt_dir / "attnres_2d_extra.pt",
+        )
+        for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json"]:
+            src_f, dst_f = src_ckpt_dir / fn, ckpt_dir / fn
+            if src_f.exists() and not dst_f.exists():
+                shutil.copy2(src_f, dst_f)
+        if (src_ckpt_dir / "tiktoken").exists() and not (ckpt_dir / "tiktoken").exists():
+            shutil.copytree(src_ckpt_dir / "tiktoken", ckpt_dir / "tiktoken")
+    else:
+        del full_sd
     if dist.is_initialized():
         dist.barrier()
-    if not is_main(rank):
-        return
-
-    ckpt_dir = out_dir / f"ckpt_{tag}"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    extra_state: dict[str, torch.Tensor] = {}
-    base_tensors: dict[str, torch.Tensor] = {}
-    fp32_sub = (
-        "e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution",
-        "post_mlp_convolution", "sconv.conv1d", "attention_input", "mlp_input",
-        "final_input", "message_input", "message_gate_proj", "forget_gate_proj",
-    )
-    for raw_k, v in full_sd.items():
-        k = wrapped_to_clean_key(raw_k)
-        if k.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
-            extra_state[k] = v.detach().float().cpu().contiguous()
-        elif any(s in k for s in fp32_sub):
-            base_tensors[k] = v.detach().float().cpu().contiguous()
-        else:
-            base_tensors[k] = v.detach().to(torch.bfloat16).cpu().contiguous()
-
-    max_bytes = int(4.5 * (1024 ** 3))
-    shards: list[dict[str, torch.Tensor]] = []
-    cur: dict[str, torch.Tensor] = {}
-    cur_b, tot_b = 0, 0
-    for k in sorted(base_tensors.keys()):
-        t = base_tensors[k]
-        nb = t.numel() * t.element_size()
-        tot_b += nb
-        if cur and cur_b + nb > max_bytes:
-            shards.append(cur)
-            cur, cur_b = {}, 0
-        cur[k] = t
-        cur_b += nb
-    if cur:
-        shards.append(cur)
-
-    wmap: dict[str, str] = {}
-    for idx, sd in enumerate(shards, start=1):
-        fn = f"model-{idx:05d}-of-{len(shards):05d}.safetensors"
-        save_file(sd, str(ckpt_dir / fn))
-        for k in sd:
-            wmap[k] = fn
-    (ckpt_dir / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {"total_size": tot_b}, "weight_map": wmap}, indent=2)
-    )
-    torch.save(
-        {
-            "mode": wrap.m.mode,
-            "loop_num_passes": wrap.m.loop_passes,
-            "vec_heads": wrap.m.vec_heads,
-            "step": step,
-            "attnres_2d_state": extra_state,
-        },
-        ckpt_dir / "attnres_2d_extra.pt",
-    )
-    for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json"]:
-        src_f, dst_f = src_ckpt_dir / fn, ckpt_dir / fn
-        if src_f.exists() and not dst_f.exists():
-            shutil.copy2(src_f, dst_f)
-    if (src_ckpt_dir / "tiktoken").exists() and not (ckpt_dir / "tiktoken").exists():
-        shutil.copytree(src_ckpt_dir / "tiktoken", ckpt_dir / "tiktoken")
 
 
 def main() -> None:
@@ -285,13 +412,11 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory")
     p.add_argument("--mode", choices=list(AttnRes2DLoopedMoE.VALID_MODES), default="attnres_2d")
     p.add_argument("--loop-passes", type=int, default=1, help="Vertical loop passes P (1..5)")
-    p.add_argument("--varloop-passes", type=str, default="", help="Optional comma-separated elastic loop depths e.g. '1,2,3' for Omni-VarLoop-2D")
-    p.add_argument("--freeze-backbone", action="store_true", help="Freeze 100% of 26.4B stock backbone to train a standalone ~10-15 KB 2D-AttnRes cartridge")
-    p.add_argument("--vec-heads", type=int, default=16, help="Number of heads for 1-gate convex Lerp write")
+    p.add_argument("--freeze-backbone", action="store_true", help="Freeze 100% of 26.4B stock backbone to train a standalone 2D-AttnRes cartridge")
     p.add_argument("--passes", type=int, default=4, help="Jacobi passes K")
     p.add_argument("--backprop-last", type=int, default=2)
     p.add_argument("--lr-base", type=float, default=5e-6)
-    p.add_argument("--lr-attnres-q", type=float, default=1e-4)
+    p.add_argument("--lr-attnres-q", type=float, default=0.0)
     p.add_argument("--lr-lambda", type=float, default=3e-4)
     p.add_argument("--lr-scalar", type=float, default=1e-2)
     p.add_argument("--msg0-pool-init", type=float, default=0.35)
@@ -304,6 +429,20 @@ def main() -> None:
     p.add_argument("--val-hard-split", type=str, default="")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--teacher-model", type=Path, default=None, help="Optional frozen BF16 teacher checkpoint dir for stationary deep-loop distillation")
+    p.add_argument("--teacher-mode", choices=list(AttnRes2DLoopedMoE.VALID_MODES), default="std", help="Teacher architecture mode ('std' or 2D-AttnRes mode for progressive cascade)")
+    p.add_argument("--teacher-jacobi-passes", type=int, default=4, help="Jacobi passes K when teacher-mode != 'std'")
+    p.add_argument("--distill-teacher-passes", type=int, default=0, help="Online deep-loop teacher passes (e.g. 3 or 4) for loop-to-temporal self-distillation")
+    p.add_argument("--distill-kl-alpha", type=float, default=0.5, help="Weight on exact 200k-vocab KL loss vs ground-truth CE")
+    p.add_argument("--distill-kl-temp", type=float, default=1.5, help="Temperature for teacher-student KL distillation")
+    p.add_argument("--distill-hid-beta", type=float, default=0.0, help="Weight on Core-exit (3L/4) cosine hidden alignment (0.0 = pure token KL+CE)")
+    p.add_argument("--lock-postlude-gates", action="store_true", help="Keep Postlude readout gates (g_h_post_*, g_h_final) locked at 0")
+    p.add_argument("--lock-prelude-gates", action="store_true", help="Keep Prelude carry gates (g_h_pre_*) locked at 0 and enable Core-Only Jacobi")
+    p.add_argument("--core-only-jacobi", action="store_true", help="Run Prelude [0, L/4) ONCE outside K-pass Jacobi loop")
+    p.add_argument("--fixed-lambda", action="store_true", help="Use zero-parameter fixed multi-timescale buffer lambda instead of learned theta_lambda")
+    p.add_argument("--const-lambda", type=float, default=None, help="Optional constant forgetting rate lambda (e.g. 0.60)")
+    p.add_argument("--core-att-only", action="store_true", help="Keep ONLY g_h_core_att in attnres_2d_minimal (12 scalars at P=1, 24 at P=2, 36 at P=3)")
+    p.add_argument("--keep-ws", action="store_true", help="Keep Pass-0 g_h_msg0 (48 scalars) in attnres_2d_minimal at P=1 to wake dormant Core MessageGates")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -318,15 +457,17 @@ def main() -> None:
     assert args.global_seqs_per_step % world == 0
     grad_accum = args.global_seqs_per_step // world
 
-    varloop_choices = [int(x) for x in args.varloop_passes.split(",") if x.strip()]
-    max_loop_passes = max([args.loop_passes] + varloop_choices)
+    max_loop_passes = args.loop_passes
     if args.freeze_backbone:
         args.lr_base = 0.0
         args.lr_attnres_q = 0.0
+    use_core_only = bool(args.core_only_jacobi or args.lock_prelude_gates or args.mode == "attnres_2d_minimal")
+    use_fixed_lam = bool(args.fixed_lambda or args.mode == "attnres_2d_minimal")
 
     if is_main(rank):
         print(
-            f"[train_looped_moe] mode={args.mode} P={max_loop_passes} varloop={varloop_choices or [max_loop_passes]} "
+            f"[train_looped_moe] mode={args.mode} P={max_loop_passes} "
+            f"core_only={use_core_only} fixed_lam={use_fixed_lam} core_att_only={args.core_att_only} keep_ws={args.keep_ws} "
             f"freeze_backbone={args.freeze_backbone} K={args.passes}(last {args.backprop_last}) "
             f"world={world} grad_accum={grad_accum} total_steps={total_steps}",
             flush=True,
@@ -338,7 +479,9 @@ def main() -> None:
     with torch.device("meta"):
         raw_model = AttnRes2DLoopedMoE(
             cfg, mode=args.mode, msg0_pool_init=args.msg0_pool_init,
-            vec_heads=args.vec_heads, grad_checkpoint=False, attn_backend="flex",
+            grad_checkpoint=False, attn_backend="flex",
+            core_only_jacobi=use_core_only, fixed_lambda=use_fixed_lam,
+            const_lambda=args.const_lambda, core_att_only=args.core_att_only, keep_ws=args.keep_ws,
         )
         wrap = LoopedMoEFSDPWrapper(raw_model, chunk_size=1024)
 
@@ -384,28 +527,35 @@ def main() -> None:
             if wrap.m.has_ws:
                 init_extra["g_h_msg0"] = torch.zeros(wrap.m.core_len, 4, dtype=torch.float32)
                 init_extra["g_h_msg0_pool"] = torch.full((wrap.m.core_len, 4), float(args.msg0_pool_init), dtype=torch.float32)
-            if wrap.m.use_lerp_write:
-                retain = torch.linspace(0.50, 0.96, wrap.m.vec_heads, dtype=torch.float32)
-                init_extra["w_beta.weight"] = torch.zeros(wrap.m.vec_heads, cfg.hidden_size, dtype=torch.float32)
-                init_extra["w_beta.bias"] = torch.log((1.0 - retain) / retain)
-            else:
-                lam_1d = init_multiscale_lambda_logits(cfg.hidden_size, 0.25, 0.95)
-                init_extra["theta_lambda"] = lam_1d.unsqueeze(0).repeat(wrap.m.loop_passes, 1) if wrap.m.is_grid else lam_1d
+            lam_1d = (
+                torch.full((cfg.hidden_size,), math.log(args.const_lambda / (1.0 - args.const_lambda)), dtype=torch.float32)
+                if args.const_lambda is not None
+                else init_multiscale_lambda_logits(cfg.hidden_size, 0.25, 0.95)
+            )
+            init_extra["theta_lambda"] = lam_1d.unsqueeze(0).repeat(wrap.m.loop_passes, 1) if wrap.m.is_grid else lam_1d
             if wrap.m.loop_passes > 1:
                 init_extra["g_h_msg_pool"] = torch.zeros(wrap.m.core_len, wrap.m.loop_passes - 1, 4, dtype=torch.float32)
 
-            ep = args.init_extra if args.init_extra is not None else (args.model / "attnres_2d_extra.pt")
-            if args.init_extra is not None and not ep.exists():
-                raise FileNotFoundError(f"--init-extra file not found: {ep}")
-            if ep.exists():
+            if args.init_extra is not None:
+                ep = args.init_extra
+                if not ep.exists():
+                    raise FileNotFoundError(f"--init-extra file not found: {ep}")
+            elif (args.model / "attnres_2d_extra.pt").exists():
+                ep = args.model / "attnres_2d_extra.pt"
+            else:
+                ep = None
+            if ep is not None:
                 extra = torch.load(ep, map_location="cpu", weights_only=False)
-                raw_st = extra.get("attnres_2d_state") or extra.get("sdtr_state") or {}
+                raw_st = extra.get("attnres_2d_state") or {}
                 adapted = AttnRes2DLoopedMoE._adapt_extra_state(raw_st, wrap.m)
                 init_extra.update(adapted)
                 print(f"[train_looped_moe] warmstarted {len(adapted)} extra tensors from {ep}", flush=True)
+            else:
+                print(f"[train_looped_moe] initializing fresh extra tensors on stock backbone {args.model}", flush=True)
 
             for ck, t in init_extra.items():
-                full_sd[clean_to_wrapped_key(ck)] = t
+                if getattr(wrap.m, ck, None) is not None:
+                    full_sd[clean_to_wrapped_key(ck)] = t
 
     set_model_state_dict(
         wrap,
@@ -413,10 +563,97 @@ def main() -> None:
         options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True, strict=True),
     )
     del full_sd
+    if args.lock_postlude_gates:
+        for raw_name, param in wrap.named_parameters():
+            cname = wrapped_to_clean_key(raw_name)
+            if cname in ("g_h_post_att", "g_h_post_mlp", "g_h_final"):
+                param.data.zero_()
+                param.requires_grad_(False)
+    if args.lock_prelude_gates:
+        for raw_name, param in wrap.named_parameters():
+            cname = wrapped_to_clean_key(raw_name)
+            if cname in ("g_h_pre_att", "g_h_pre_mlp"):
+                param.data.zero_()
+                param.requires_grad_(False)
     if dist.is_initialized():
         dist.barrier()
     if is_main(rank):
         print(f"[FSDP2] broadcast 26.4B model across {world} GPUs in {time.perf_counter()-t_load:.1f}s | added_params={wrap.m.count_added_params():,}", flush=True)
+
+    t_wrap: TeacherFSDPWrapper | None = None
+    if args.teacher_model is not None and args.distill_teacher_passes > 0:
+        t_load_teach = time.perf_counter()
+        t_cfg = Inkling2Config.from_json(args.teacher_model / "config.json", loop_num_passes=args.distill_teacher_passes)
+        t_fp32_sub = (
+            "e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution",
+            "post_mlp_convolution", "sconv.conv1d", "attention_input", "mlp_input",
+            "final_input", "message_input", "message_gate_proj", "forget_gate_proj",
+        )
+        with torch.device("meta"):
+            t_raw = AttnRes2DLoopedMoE(t_cfg, mode=args.teacher_mode, grad_checkpoint=False, attn_backend="flex")
+            t_wrap = TeacherFSDPWrapper(t_raw, jacobi_passes=args.teacher_jacobi_passes)
+        t_extra_params = {
+            t_p for t_nm, t_p in t_wrap.named_parameters()
+            if wrapped_to_clean_key(t_nm).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
+        }
+        for t_nm, t_p in t_wrap.m.named_parameters():
+            is_fp32 = any(s in t_nm for s in t_fp32_sub) or t_nm.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
+            t_p.data = t_p.data.to(torch.float32 if is_fp32 else torch.bfloat16)
+            t_p.requires_grad_(False)
+        for t_i in range(len(t_wrap.m.model.layers)):
+            fully_shard(t_wrap.m.model.layers[t_i], mp_policy=mp, reshard_after_forward=True)
+        fully_shard(t_wrap.m.model.embed_tokens, mp_policy=mp, reshard_after_forward=True)
+        # Keep teacher lm_head and tiny 2D-AttnRes extra params unsharded across ranks.
+        fully_shard(t_wrap, mp_policy=mp, reshard_after_forward=True, ignored_params={t_wrap.m.lm_head.weight} | t_extra_params)
+        t_wrap.to_empty(device=device)
+        t_sd: dict[str, torch.Tensor] = {}
+        if is_main(rank):
+            t_idx = json.loads((args.teacher_model / "model.safetensors.index.json").read_text())
+            for t_sf in sorted(set(t_idx["weight_map"].values())):
+                t_shard = load_file(str(args.teacher_model / t_sf), device="cpu")
+                for t_ck, t_ten in t_shard.items():
+                    t_sd[clean_to_wrapped_key(t_ck)] = t_ten if any(s in t_ck for s in t_fp32_sub) else t_ten.to(torch.bfloat16)
+            if t_wrap.m.has_carry:
+                t_ep = args.teacher_model / "attnres_2d_extra.pt"
+                if not t_ep.exists():
+                    raise FileNotFoundError(f"2D teacher requires {t_ep}")
+                t_init_extra: dict[str, torch.Tensor] = {
+                    "g_h_pre_att": torch.zeros(t_wrap.m.loop_start - 1, dtype=torch.float32),
+                    "g_h_pre_mlp": torch.zeros(t_wrap.m.loop_start, dtype=torch.float32),
+                    "g_h_core_att": torch.zeros(t_wrap.m.core_len, t_wrap.m.loop_passes, dtype=torch.float32),
+                    "g_h_core_mlp": torch.zeros(t_wrap.m.core_len, t_wrap.m.loop_passes, dtype=torch.float32),
+                    "g_h_post_att": torch.zeros(t_wrap.m.post_len, dtype=torch.float32),
+                    "g_h_post_mlp": torch.zeros(t_wrap.m.post_len, dtype=torch.float32),
+                    "g_h_final": torch.zeros((), dtype=torch.float32),
+                }
+                if t_wrap.m.has_ws:
+                    t_init_extra["g_h_msg0"] = torch.zeros(t_wrap.m.core_len, 4, dtype=torch.float32)
+                    t_init_extra["g_h_msg0_pool"] = torch.full((t_wrap.m.core_len, 4), float(args.msg0_pool_init), dtype=torch.float32)
+                t_lam = init_multiscale_lambda_logits(t_cfg.hidden_size, 0.25, 0.95)
+                t_init_extra["theta_lambda"] = t_lam.unsqueeze(0).repeat(t_wrap.m.loop_passes, 1) if t_wrap.m.is_grid else t_lam
+                if t_wrap.m.loop_passes > 1:
+                    t_init_extra["g_h_msg_pool"] = torch.zeros(t_wrap.m.core_len, t_wrap.m.loop_passes - 1, 4, dtype=torch.float32)
+                t_ex = torch.load(t_ep, map_location="cpu", weights_only=False)
+                t_raw_st = t_ex.get("attnres_2d_state") or {}
+                t_init_extra.update(AttnRes2DLoopedMoE._adapt_extra_state(t_raw_st, t_wrap.m))
+                for t_ck, t_ten in t_init_extra.items():
+                    t_sd[clean_to_wrapped_key(t_ck)] = t_ten.to(torch.float32)
+        set_model_state_dict(
+            t_wrap,
+            model_state_dict=t_sd,
+            options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True, strict=True),
+        )
+        del t_sd
+        t_wrap.eval()
+        if dist.is_initialized():
+            dist.barrier()
+        if is_main(rank):
+            print(
+                f"[FSDP2] broadcast frozen 26.4B teacher ({args.teacher_model.name}, mode={args.teacher_mode}, "
+                f"P={args.distill_teacher_passes}, K={1 if args.teacher_mode == 'std' else args.teacher_jacobi_passes}) "
+                f"in {time.perf_counter()-t_load_teach:.1f}s",
+                flush=True,
+            )
 
     if args.freeze_backbone:
         for raw_name, param in wrap.named_parameters():
@@ -432,9 +669,9 @@ def main() -> None:
         name = wrapped_to_clean_key(raw_name)
         if name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
             replicated_params.append(param)
-        if name.startswith("g_h_") or name == "w_beta.bias":
+        if name.startswith("g_h_"):
             scalar_p.append(param)
-        elif name in ("theta_lambda", "w_beta.weight"):
+        elif name == "theta_lambda":
             lambda_p.append(param)
         elif args.lr_attnres_q > 0.0 and any(s in name for s in attnres_q_sub):
             attnres_q_p.append(param)
@@ -492,7 +729,7 @@ def main() -> None:
         step_1 = step + 1
         mult = lr_mult(step)
         freeze_base = args.freeze_backbone or (wrap.m.has_carry and (step < args.freeze_base_steps))
-        step_lp = varloop_choices[step % len(varloop_choices)] if varloop_choices else max_loop_passes
+        step_lp = max_loop_passes
 
         if opt_base is not None:
             for g in opt_base.param_groups:
@@ -512,13 +749,17 @@ def main() -> None:
         for ga in range(grad_accum):
             s_idx = (step * args.global_seqs_per_step + ga * world + rank) % train_ds.n_seqs
             ids, lbl, doc = train_ds.get_batch([s_idx], device)
-            ga_lp = varloop_choices[(step * grad_accum + ga) % len(varloop_choices)] if varloop_choices else step_lp
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 loss, _ = wrap(
                     ids, lbl, doc,
                     passes=args.passes if wrap.m.has_carry else 1,
                     backprop_last=args.backprop_last if wrap.m.has_carry else 1,
-                    active_loop_passes=ga_lp,
+                    active_loop_passes=step_lp,
+                    distill_teacher_passes=args.distill_teacher_passes,
+                    distill_kl_alpha=args.distill_kl_alpha,
+                    distill_kl_temp=args.distill_kl_temp,
+                    distill_hid_beta=args.distill_hid_beta,
+                    teacher_model=t_wrap,
                 )
             (loss / float(grad_accum)).backward()
             step_loss += float(loss.item()) / float(grad_accum)
@@ -568,12 +809,6 @@ def main() -> None:
         if step_1 % args.eval_every == 0 or step_1 == total_steps:
             ev = evaluate_multipass_fsdp(wrap, val_ds, eval_ks, args.val_seqs, rank, world, device)
             ev_hard = evaluate_multipass_fsdp(wrap, val_hard_ds, eval_ks, val_hard_ds.n_seqs, rank, world, device) if val_hard_ds is not None else None
-            if varloop_choices:
-                ev["by_varloop_p"] = {
-                    f"P{vp}": evaluate_multipass_fsdp(wrap, val_ds, [1, 3, 4], args.val_seqs, rank, world, device, active_loop_passes=vp)
-                    for vp in sorted(set(varloop_choices))
-                    if vp != max_loop_passes
-                }
             if is_main(rank):
                 tel = wrap.m.collect_telemetry()
                 ev["step"], ev["tokens"] = step_1, step_1 * toks_per_step

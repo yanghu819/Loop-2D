@@ -112,17 +112,19 @@ VERIFIED_DATA = {
         "lam_edges": [i / 24.0 for i in range(25)],
     },
     "vllm_h200_b1": {
-        # Disk-verified Official Day-0 vLLM v0.35.0.dev0 (NVFP4 + MXFP8 + CUDAGraph, B = 1, gen_2048) on H200
-        # Zero-overhead has_ws=False (+0 B KV) RBA-boosted Triton plugin — uniform 55M SFT checkpoints across P = 1, 2, 3
-        "stock_tps": [369.60, 229.26, 167.11],   # Stock P=1, P=2, P=3 (B=1 tok/s on H200)
-        "ours_tps": [352.80, 222.07, 161.86],    # Loop-2D P=1 (Pure 1xD), P=2 (Pure 1xD+Lerp), P=3 (2D-Grid) — 95.5%-96.9% of Stock
-        "stock_aime": [66.81, 84.44, 85.97],     # Stock P=1, P=2, P=3
-        "ours_aime": [75.69, 85.69, 87.50],      # Loop-2D P=1 (75.69%), P=2 (Lerp 85.69%; static 86.11%), P=3 (2D-Grid 87.50%)
-        "ours_aime_26m_p1": 72.08,               # Loop-2D Pure 1xD P=1 (26M matched SFT)
-        "stock_gpqa": [52.78, 70.96, 75.38],     # Stock P=1, P=2, P=3
-        "ours_gpqa": [62.63, 73.23, 76.26],      # Loop-2D P=1 (62.63%), P=2 (Lerp 73.23%), P=3 (2D-Grid 76.26%)
-        "stock_aime_tok": [16565, 12038, 11291],
-        "ours_aime_tok": [13675, 11393, 10831],  # Strictly matched mean AIME tokens from the exact same checkpoints
+        # Disk-verified Official Day-0 vLLM v0.35.0.dev0 (NVFP4 + MXFP8 + CUDAGraph, B = 1) on NVIDIA H200
+        # Strictly fair same-kernel comparison against untouched Stock Inkling (P = 1, 2, 3, 4; zero baseline depression)
+        "stock_tps": [368.09, 230.59, 166.81, 130.87],   # Untouched Stock P=1, P=2, P=3, P=4 (B=1 tok/s)
+        "ours_tps": [323.41, 216.51, 165.61],            # Loop-2D Max-Acc P=1 (480 B: 87.9%), P=2 (93.9%), P=3 (99.3% of Stock)
+        "fast_tps": [323.41, 226.46, 165.61],            # Loop-2D Speed/Minimal: P=1 (480 B: 87.9%), P=2 (Zero-ws: 98.2%), P=3 (672 B PF=1: 99.3%)
+        "stock_aime": [66.81, 84.44, 85.97, 88.06],      # Stock P=1, P=2, P=3, P=4 (exact sealed summary.json, 720 rollouts each)
+        "ours_aime": [83.89, 87.36, 88.61],              # Loop-2D Max-Acc: P=1 (480 B K=10: 83.89%), P=2 (87.36%, 100% AMC23), P=3 (88.61%, 100% AMC23)
+        "fast_aime": [83.89, 86.39, 87.92],              # Loop-2D Speed/Minimal: P=1 (480 B: 83.89%), P=2 (Zero-ws: 86.39%), P=3 (672 B PF=1: 87.92%, 144 B: 87.50%)
+        "stock_gpqa": [52.78, 70.96, 75.38],
+        "ours_gpqa": [66.92, 73.23, 76.26],
+        "stock_aime_tok": [16565, 12038, 11291, 10998],  # Exact sealed mean AIME tokens (tml_p1..3_base, stock_p4_comp)
+        "ours_aime_tok": [11931, 11407, 10954],          # Exact sealed mean AIME tokens (p1_480b_k10_s90, cas_mp5p2_8722_fin, indp4to3_s170)
+        "fast_aime_tok": [11931, 11546, 11004],          # Exact sealed mean AIME tokens (p1_480b_k10_s90, cas_p2grid_8722_fin, p3_672b_p4k6_fin_pf1)
     },
 }
 
@@ -211,15 +213,15 @@ def make_fig1(out_dir: Path) -> None:
     ax.text(0.50, 0.815, "Jacobi must run ALL 100% layers every pass", ha="center", va="center", fontsize=9.0, color="#B45309", fontweight="bold")
     _box(ax, 0.06, 0.038, 0.88, 0.056, "Overhead: Dual a/b stream · No 3L/4 cutoff · No λ", "#FEF3C7", "#F59E0B", tc="#92400E", fs=9.0, r=0.015)
 
-    # ---- Panel 3: 2D-AttnRes (Ours — Best Practice) ----
+    # ---- Panel 3: 2D-AttnRes (Ours — Core-Only Minimalist Best Practice) ----
     ax = fig.add_subplot(gs[0, 2])
     ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis("off")
     _box(ax, 0.02, 0.02, 0.96, 0.96, "", "#EFF6FF", C_HERO, lw=2.2, r=0.03, zorder=1)
-    ax.text(0.50, 0.935, "(C)  2D-AttnRes  (Ours — Best Practice)", ha="center", va="center", fontsize=12.5, fontweight="bold", color=C_HERO_DARK)
-    ax.text(0.50, 0.882, "One shared 2D AttnRes pool + 1-line λ at 3L/4", ha="center", va="center", fontsize=9.8, color=C_HERO)
+    ax.text(0.50, 0.935, "(C)  Loop-2D  (Core-Only Minimalist)", ha="center", va="center", fontsize=12.5, fontweight="bold", color=C_HERO_DARK)
+    ax.text(0.50, 0.882, "Core-Only [L/4, 3L/4] Jacobi (50% layers) + 0-param fixed λ", ha="center", va="center", fontsize=9.5, color=C_HERO)
 
     # Token t-1
-    _box(ax, 0.06, 0.185, 0.27, 0.115, "Prelude\n0 → L/4", "#FFFFFF", C_HERO, fs=8.6)
+    _box(ax, 0.06, 0.185, 0.27, 0.115, "Prelude 0→L/4\n(Run 1× Only)", "#F1F5F9", "#94A3B8", tc=C_MUTED, fs=8.2)
     _box(ax, 0.06, 0.355, 0.27, 0.225, "Core\nL/4 → 3L/4\n(Write u_{3L/4})", "#DBEAFE", C_HERO, tc=C_HERO_DARK, fs=8.4)
     _box(ax, 0.06, 0.695, 0.27, 0.12, "Readout\n3L/4 → L\n(Skipped K−1×)", "#F1F5F9", "#94A3B8", tc=C_MUTED, fs=8.1)
     ax.text(0.195, 0.132, "Token t−1", ha="center", va="center", fontsize=10, fontweight="bold", color=C_TEXT)
@@ -228,24 +230,23 @@ def make_fig1(out_dir: Path) -> None:
 
     # 3L/4 boundary line with crisp pill label
     ax.plot([0.05, 0.95], [0.635, 0.635], color=C_VIOLET, ls="--", lw=1.7, zorder=2)
-    ax.text(0.50, 0.635, "3L/4 Sub-Readout Cutoff", ha="center", va="center", fontsize=8.4, fontweight="bold", color=C_VIOLET,
+    ax.text(0.50, 0.635, "L/4..3L/4 Core-Only Cutoff", ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_VIOLET,
             bbox=dict(boxstyle="round,pad=0.20", fc="#FFFFFF", ec=C_VIOLET, lw=0.9), zorder=6)
 
     # Token t
-    _box(ax, 0.67, 0.185, 0.27, 0.115, "Prelude\n0 → L/4", "#FFFFFF", C_HERO, fs=8.6)
-    _box(ax, 0.67, 0.355, 0.27, 0.225, "Unified 2D Pool\nSoftmax([V_blk(t),\n             H_{t−1}])", "#2563EB", C_HERO_DARK, tc="#FFFFFF", fs=8.2)
+    _box(ax, 0.67, 0.185, 0.27, 0.115, "Prelude 0→L/4\n(Run 1× Only)", "#FFFFFF", "#94A3B8", tc=C_MUTED, fs=8.2)
+    _box(ax, 0.67, 0.355, 0.27, 0.225, "Core 2D Pool\nSoftmax([V_blk(t),\n             H_{t−1}])", "#2563EB", C_HERO_DARK, tc="#FFFFFF", fs=8.2)
     _box(ax, 0.67, 0.695, 0.27, 0.12, "Readout\n3L/4 → L\n+ LM Head", "#FFFFFF", C_HERO, tc=C_TEXT, fs=8.3)
     ax.text(0.805, 0.132, "Token t", ha="center", va="center", fontsize=10, fontweight="bold", color=C_TEXT)
     _arrow(ax, (0.805, 0.305), (0.805, 0.35), color=C_HERO, lw=1.7)
     _arrow(ax, (0.805, 0.585), (0.805, 0.69), color=C_HERO, lw=1.7)
 
     # 1-Line Contractive Gate H_{t-1} bridge
-    _box(ax, 0.375, 0.385, 0.25, 0.175, "1-Line Gate λ\nH_t = Norm(\n  λ·H_{t−1} + û)", "#F3E8FF", C_VIOLET, tc="#5B21B6", fs=8.2, lw=1.6, r=0.02, zorder=5)
+    _box(ax, 0.375, 0.385, 0.25, 0.175, "0-Param Gate λ\nH_t = Norm(\n  λ·H_{t−1} + û)", "#F3E8FF", C_VIOLET, tc="#5B21B6", fs=8.2, lw=1.6, r=0.02, zorder=5)
     _arrow(ax, (0.335, 0.53), (0.373, 0.50), color=C_VIOLET, lw=2.2)
     _arrow(ax, (0.628, 0.47), (0.668, 0.47), color=C_HERO, lw=2.2)
-    _arrow(ax, (0.628, 0.41), (0.668, 0.25), color=C_HERO, lw=1.7, rad=0.14)
 
-    _box(ax, 0.055, 0.038, 0.89, 0.056, "+0 B KV · 9.8 KB Params (MoE) · Pure AdamW · 0.00 Step-0 ID", "#DCFCE7", "#16A34A", tc="#14532D", fs=8.7, r=0.015)
+    _box(ax, 0.055, 0.038, 0.89, 0.056, "+0 B KV · 96–480 B Minimalist · Pure AdamW · 0.00 Step-0 ID", "#DCFCE7", "#16A34A", tc="#14532D", fs=8.6, r=0.015)
 
     out_path = out_dir / "fig1_2d_attnres_architecture.png"
     fig.savefig(out_path, bbox_inches="tight")
@@ -624,74 +625,72 @@ def make_fig5(out_dir: Path) -> None:
 # Figure 6: Official Day-0 vLLM B=1 Decode Speed & End-to-End Solve Latency
 # ---------------------------------------------------------------------------
 def make_fig6(out_dir: Path) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 5.8), gridspec_kw={"width_ratios": [1.08, 1.0]})
-    fig.subplots_adjust(wspace=0.22, top=0.82, bottom=0.15, left=0.06, right=0.97)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 5.9), gridspec_kw={"width_ratios": [1.14, 1.0]})
+    fig.subplots_adjust(wspace=0.22, top=0.81, bottom=0.15, left=0.06, right=0.97)
     fig.suptitle(
         "Official Day-0 vLLM on NVIDIA H200 (B = 1): Decode Speed & End-to-End AIME Solve Time",
         fontsize=14.6, fontweight="bold", color=C_TEXT, y=0.96,
     )
     fig.text(
         0.5, 0.90,
-        "Official 19 GB NVFP4 + MXFP8 Engine (CUDAGraph, batch_size = 1) · +0 B Extra KV Cache",
-        ha="center", fontsize=10.3, color=C_MUTED,
+        "Official 19 GB NVFP4 + MXFP8 Engine (CUDAGraph, batch_size = 1) · +0 B Extra KV Cache · 87.9%–99.3% Same-Kernel TPS Retention",
+        ha="center", fontsize=10.2, color=C_MUTED,
     )
 
     vb = VERIFIED_DATA["vllm_h200_b1"]
-    # Order left-to-right: P=3 (2.0x KV), P=2 (1.5x KV), P=1 (1.0x KV)
     p_labels = ["P = 3\n(2.0× KV)", "P = 2\n(1.5× KV)", "P = 1\n(1.0× KV)"]
-    st_tps = vb["stock_tps"][::-1]
-    ou_tps = vb["ours_tps"][::-1]
+    st_tps = vb["stock_tps"][:3][::-1]
+    ou_tps = vb["ours_tps"][:3][::-1]
+    fa_tps = vb["fast_tps"][:3][::-1]
 
     bx = np.arange(3)
-    w = 0.35
+    w = 0.25
     ax1.grid(True, axis="y", color=C_GRID, linewidth=0.9, zorder=0)
     ax1.set_axisbelow(True)
-    ax1.bar(bx - w / 2, st_tps, width=w, color=C_STOCK, edgecolor="#FFFFFF", lw=1.2, zorder=3, label="Stock Inkling VarLoop")
-    ax1.bar(bx + w / 2, ou_tps, width=w, color=C_HERO, edgecolor="#FFFFFF", lw=1.2, zorder=4, label="Loop-2D: + 2D-AttnRes (+0 B KV)")
+    ax1.bar(bx - w, st_tps, width=w, color=C_STOCK, edgecolor="#FFFFFF", lw=1.1, zorder=3, label="Stock Inkling VarLoop")
+    ax1.bar(bx, ou_tps, width=w, color=C_HERO, edgecolor="#FFFFFF", lw=1.1, zorder=4, label="Loop-2D Max-Accuracy (+0 B KV)")
+    ax1.bar(bx + w, fa_tps, width=w, color=C_TEAL, edgecolor="#FFFFFF", lw=1.1, zorder=5, label="Loop-2D Speed / Minimal (96–480 B)")
 
-    ymax1 = max(max(st_tps), max(ou_tps)) * 1.22
-    for xi, vs, vo in zip(bx, st_tps, ou_tps):
-        ax1.text(xi - w / 2, vs + ymax1 * 0.015, f"{vs:.1f}", ha="center", va="bottom", fontsize=9.6, fontweight="bold", color=C_MUTED)
-        ax1.text(xi + w / 2, vo + ymax1 * 0.015, f"{vo:.1f}", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=C_HERO_DARK)
-        ret_pct = 100.0 * vo / vs
-        ax1.text(xi + w / 2, vo * 0.50, f"{ret_pct:.0f}%", ha="center", va="center", fontsize=9.0, fontweight="bold", color="#FFFFFF", zorder=5)
+    ymax1 = max(max(st_tps), max(fa_tps)) * 1.24
+    for xi, vs, vo, vf in zip(bx, st_tps, ou_tps, fa_tps):
+        ax1.text(xi - w, vs + ymax1 * 0.015, f"{vs:.1f}", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=C_MUTED)
+        ax1.text(xi, vo + ymax1 * 0.015, f"{vo:.1f}", ha="center", va="bottom", fontsize=8.9, fontweight="bold", color=C_HERO_DARK)
+        ax1.text(xi + w, vf + ymax1 * 0.015, f"{vf:.1f}", ha="center", va="bottom", fontsize=8.9, fontweight="bold", color=C_TEAL)
+        ax1.text(xi + w, vf * 0.50, f"{100.0*vf/vs:.0f}%", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#FFFFFF", zorder=6)
 
     ax1.set_title("(A) Official Day-0 vLLM Speed (tok/s, B = 1)", pad=10, color=C_TEXT)
     ax1.set_ylabel("Decode Throughput — TPS (tokens / sec)")
     ax1.set_xticks(bx)
     ax1.set_xticklabels(p_labels, fontsize=10.2, fontweight="bold")
     ax1.set_ylim(0, ymax1)
-    ax1.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor=C_GRID, fontsize=9.2)
+    ax1.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor=C_GRID, fontsize=8.9)
 
     # ---- Right Panel: Wall-Clock Seconds per AIME Problem (Tokens / TPS) ----
-    n_ours = len(vb["ours_aime_tok"])
-    lat_labels = ["Stock\nP = 1", "Loop-2D\nP = 1 (1×D)", "Stock\nP = 2", "Loop-2D\nP = 2 (Lerp)", "Stock\nP = 3"]
+    lat_labels = ["Stock\nP=1", "Loop-2D\nP=1", "Stock\nP=2", "Zero-ws\nP=2", "Stock\nP=3", "144B\nP=3", "Stock\nP=4"]
     lat_vals = [
         vb["stock_aime_tok"][0] / vb["stock_tps"][0],
         vb["ours_aime_tok"][0] / vb["ours_tps"][0],
         vb["stock_aime_tok"][1] / vb["stock_tps"][1],
-        vb["ours_aime_tok"][1] / vb["ours_tps"][1],
+        vb["fast_aime_tok"][1] / vb["fast_tps"][1],
         vb["stock_aime_tok"][2] / vb["stock_tps"][2],
+        vb["fast_aime_tok"][2] / vb["fast_tps"][2],
+        vb["stock_aime_tok"][3] / vb["stock_tps"][3],
     ]
-    lat_cols = [C_STOCK, C_HERO, C_STOCK, C_HERO, C_STOCK]
-    if n_ours >= 3:
-        lat_labels.append("Loop-2D\nP = 3 (Grid)")
-        lat_vals.append(vb["ours_aime_tok"][2] / vb["ours_tps"][2])
-        lat_cols.append(C_HERO)
+    lat_cols = [C_STOCK, C_HERO, C_STOCK, C_TEAL, C_STOCK, C_TEAL, C_STOCK]
 
     lx = np.arange(len(lat_vals))
     ax2.grid(True, axis="y", color=C_GRID, linewidth=0.9, zorder=0)
     ax2.set_axisbelow(True)
-    ax2.bar(lx, lat_vals, width=0.54, color=lat_cols, edgecolor="#FFFFFF", lw=1.2, zorder=3)
+    ax2.bar(lx, lat_vals, width=0.56, color=lat_cols, edgecolor="#FFFFFF", lw=1.2, zorder=3)
 
-    ymax2 = max(lat_vals) * 1.24
+    ymax2 = max(lat_vals) * 1.22
     for xi, lv in zip(lx, lat_vals):
-        ax2.text(xi, lv + ymax2 * 0.018, f"{lv:.1f}s", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=C_TEXT)
+        ax2.text(xi, lv + ymax2 * 0.018, f"{lv:.1f}s", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=C_TEXT)
 
     ax2.set_title("(B) Mean Wall-Clock Time per AIME Problem (B = 1)", pad=10, color=C_TEXT)
     ax2.set_ylabel("Mean Solve Time (seconds)")
     ax2.set_xticks(lx)
-    ax2.set_xticklabels(lat_labels, fontsize=9.6, fontweight="bold")
+    ax2.set_xticklabels(lat_labels, fontsize=9.0, fontweight="bold")
     ax2.set_ylim(0, ymax2)
 
     out_path = out_dir / "fig6_inkling_cudagraph_speed.png"
@@ -701,136 +700,184 @@ def make_fig6(out_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 0 (Hero): Minimalist Accuracy (%) vs. Official Day-0 vLLM B=1 TPS
+# Figure 0 (Hero / Paper Figure 1): AIME Accuracy vs. Day-0 vLLM Speed & Latency
 # ---------------------------------------------------------------------------
 def make_fig0(out_dir: Path) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 6.5))
-    fig.subplots_adjust(left=0.058, right=0.985, top=0.76, bottom=0.13, wspace=0.19)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.8, 6.7))
+    fig.subplots_adjust(left=0.056, right=0.985, top=0.755, bottom=0.135, wspace=0.18)
     fig.suptitle(
-        "Inkling VarLoop (26.4B): Reasoning Accuracy vs. Official Day-0 vLLM Speed (B = 1)",
-        fontsize=15.0, fontweight="bold", color=C_TEXT, y=0.962,
+        "Loop-2D: Competition Math Pareto Frontier on Official Day-0 vLLM (26.4B Inkling, B = 1 on H200)",
+        fontsize=14.6, fontweight="bold", color=C_TEXT, y=0.964,
     )
     fig.text(
         0.5, 0.908,
-        "Measured on NVIDIA H200 (Official NVFP4 + MXFP8 vLLM, batch_size = 1) · Each Method at Its Fastest Engine Speed",
-        ha="center", fontsize=10.4, color=C_MUTED,
+        "Unified 2D-AttnRes + Core-Only Minimalism (96–480 B Scalars, +0 B KV Cache) · Official NVFP4 + MXFP8 CUDAGraph Engine",
+        ha="center", fontsize=10.2, color=C_MUTED,
     )
 
     vb = VERIFIED_DATA["vllm_h200_b1"]
-    # Order P=3 -> P=2 -> P=1 (left-to-right increasing TPS)
     x_st = vb["stock_tps"][::-1]
-    y_st_aime = vb["stock_aime"][::-1]
-    y_st_gpqa = vb["stock_gpqa"][::-1]
+    y_st = vb["stock_aime"][::-1]
+    st_names = [f"P={p}" for p in range(1, len(x_st) + 1)][::-1]
 
-    n_aime = len(vb["ours_aime"])
-    x_ou_aime = vb["ours_tps"][:n_aime][::-1]
-    y_ou_aime = vb["ours_aime"][::-1]
-    p_ou_aime = [f"P={p}" for p in range(1, n_aime + 1)][::-1]
+    x_ou = vb["ours_tps"][::-1]
+    y_ou = vb["ours_aime"][::-1]
+    ou_names = [f"P={p}" for p in range(1, len(x_ou) + 1)][::-1]
 
-    n_gpqa = len(vb["ours_gpqa"])
-    x_ou_gpqa = vb["ours_tps"][:n_gpqa][::-1]
-    y_ou_gpqa = vb["ours_gpqa"][::-1]
-    p_ou_gpqa = [f"P={p}" for p in range(1, n_gpqa + 1)][::-1]
+    x_fa = vb["fast_tps"][::-1]
+    y_fa = vb["fast_aime"][::-1]
 
-    xmin = 135.0
-    xmax = 425.0
-    dx = xmax - xmin
+    lat_st = [tok / tps for tok, tps in zip(vb["stock_aime_tok"], vb["stock_tps"])][::-1]
+    lat_ou = [tok / tps for tok, tps in zip(vb["ours_aime_tok"], vb["ours_tps"])][::-1]
+    lat_fa = [tok / tps for tok, tps in zip(vb["fast_aime_tok"], vb["fast_tps"])][::-1]
 
     # ---- Left Panel: AIME 24/25/26 (%) vs Official Day-0 vLLM B=1 TPS ----
     ax1.grid(True, color=C_GRID, linewidth=0.9, zorder=0)
     ax1.set_axisbelow(True)
 
     l_st, = ax1.plot(
-        x_st, y_st_aime, "--o", color=C_STOCK, lw=2.3, ms=8.5,
-        markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=3,
-        label="Stock Inkling VarLoop (P = 1, 2, 3)",
+        x_st, y_st, "--o", color=C_STOCK, lw=2.2, ms=8.2,
+        markerfacecolor="#FFFFFF", markeredgewidth=2.0, zorder=3,
+        label="Stock Inkling VarLoop (P = 1, 2, 3, 4)",
     )
     l_ou, = ax1.plot(
-        x_ou_aime, y_ou_aime, "-o", color=C_HERO, lw=3.2, ms=9.5, zorder=5,
-        label="Loop-2D: + 2D-AttnRes (+0 B KV, 95.5–97% TPS)",
+        x_ou, y_ou, "-o", color=C_HERO, lw=3.2, ms=9.6, zorder=5,
+        label="Loop-2D Max-Accuracy (P = 1 [480 B]: 83.89%, P = 2: 87.36%, P = 3: 88.61%)",
+    )
+    l_fa = ax1.scatter(
+        x_fa[0:2], y_fa[0:2], marker="D", s=86, color=C_TEAL, edgecolor="#FFFFFF", lw=1.3, zorder=6,
+        label="Core-Only Speed / Minimal (672 B P=3: 99.3% Stock TPS · Zero-ws P=2: 98.2% Stock TPS)",
     )
 
-    st_p_names = ["P=3", "P=2", "P=1"]
-    st_offsets_aime = [(0.0, -1.65, "center", "top"), (-6.0, -1.65, "right", "top"), (0.0, -1.7, "center", "top")]
-    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_st, y_st_aime, st_p_names, st_offsets_aime):
-        ax1.text(xv + ox, yv + oy, f"Stock {pn}\n({xv:.0f}, {yv:.1f}%)",
-                 ha=ha_v, va=va_v, fontsize=9.0, fontweight="bold", color=C_STOCK)
+    st_off_tps = [
+        (0.0, -1.70, "center", "top"),    # Stock P=4 (130.9, 88.06)
+        (-16.0, -1.45, "center", "top"),  # Stock P=3 (166.8, 85.97)
+        (0.0, -1.80, "center", "top"),    # Stock P=2 (230.6, 84.44)
+        (0.0, -1.65, "center", "top"),    # Stock P=1 (368.1, 66.81)
+    ]
+    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_st, y_st, st_names, st_off_tps):
+        ax1.text(xv + ox, yv + oy, f"Stock {pn}\n({xv:.0f}, {yv:.2f}%)",
+                 ha=ha_v, va=va_v, fontsize=8.7, fontweight="bold", color=C_STOCK)
 
-    ou_offsets_aime = (
-        [(-4.0, 1.35, "left", "bottom"), (8.0, 0.95, "left", "bottom"), (4.0, 1.25, "left", "bottom")]
-        if n_aime >= 3
-        else [(0.0, 1.35, "center", "bottom"), (4.0, 1.25, "left", "bottom")]
-    )
-    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_ou_aime, y_ou_aime, p_ou_aime, ou_offsets_aime):
+    ou_off_tps = [
+        (-11.0, 1.15, "center", "bottom"), # Loop-2D P=3 (165.6, 88.61)
+        (-2.0, 1.25, "center", "bottom"),  # Loop-2D P=2 (216.5, 87.36)
+        (16.0, 1.15, "center", "bottom"),  # Loop-2D P=1 (321.8, 83.75)
+    ]
+    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_ou, y_ou, ou_names, ou_off_tps):
         ax1.text(xv + ox, yv + oy, f"Loop-2D {pn}\n({xv:.0f}, {yv:.2f}%)",
-                 ha=ha_v, va=va_v, fontsize=9.3, fontweight="bold", color=C_HERO_DARK)
+                 ha=ha_v, va=va_v, fontsize=9.1, fontweight="bold", color=C_HERO_DARK)
 
+    # Clean annotations for 144B P=3 (165.6, 87.50) and Zero-ws P=2 (226.5, 86.39) in 100% open whitespace!
     ax1.annotate(
-        "", xy=(vb["ours_tps"][0] + 1.5, vb["ours_aime"][0] - 0.55),
-        xytext=(vb["stock_tps"][0] - 1.5, vb["stock_aime"][0] + 0.55),
-        arrowprops=dict(arrowstyle="->", color=C_HERO, lw=2.0, ls="-"),
+        "Zero-ws P=2\n(226, 86.39%)", xy=(x_fa[1], y_fa[1]), xytext=(272.0, 89.1),
+        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_TEAL,
+        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.3),
     )
-    mid_x1 = 0.5 * (vb["ours_tps"][0] + vb["stock_tps"][0]) + 6.0
-    mid_y1 = 0.5 * (vb["ours_aime"][0] + vb["stock_aime"][0]) + 0.3
-    ax1.text(mid_x1, mid_y1, "+8.9% AIME\n(95.5% TPS)", ha="left", va="center",
-             fontsize=9.2, fontweight="bold", color=C_HERO)
+    ax1.annotate(
+        "672 B P=3 (PF=1)\n(166, 87.92%)", xy=(x_fa[0], y_fa[0]), xytext=(190.0, 78.8),
+        ha="center", va="top", fontsize=8.5, fontweight="bold", color=C_TEAL,
+        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.3),
+    )
 
-    ax1.set_title("(A) Competition Math: AIME 24 / 25 / 26", pad=10, color=C_TEXT)
+    # Callout 1: P=1 +17.1% AIME over Stock P=1
+    ax1.annotate(
+        "", xy=(vb["ours_tps"][0] + 2.0, vb["ours_aime"][0] - 0.55),
+        xytext=(vb["stock_tps"][0] - 2.0, vb["stock_aime"][0] + 0.55),
+        arrowprops=dict(arrowstyle="->", color=C_HERO, lw=2.1),
+    )
+    ax1.text(
+        0.5 * (vb["ours_tps"][0] + vb["stock_tps"][0]) + 5.0,
+        0.5 * (vb["ours_aime"][0] + vb["stock_aime"][0]) - 0.8,
+        "+17.1% AIME\nat P = 1\n(Only 480 B)",
+        ha="left", va="center", fontsize=8.9, fontweight="bold", color=C_HERO,
+        bbox=dict(boxstyle="round,pad=0.22", fc="#EFF6FF", ec=C_HERO, lw=0.9),
+    )
+
+    ax1.text(
+        198.0,
+        72.6,
+        "P=2 (87.36%) > Stock P=3 (1.30× TPS)\nZero-ws P=2 (86.39%) > Stock P=3 (1.36× TPS)\nP=3 (88.61%) > Stock P=4 (1.27× TPS)",
+        ha="center", va="top", fontsize=8.4, fontweight="bold", color=C_TEAL,
+        bbox=dict(boxstyle="round,pad=0.24", fc="#F0FDFA", ec=C_TEAL, lw=0.9),
+    )
+
+    ax1.set_title("(A) Accuracy vs. Decode Throughput (Higher & Right is Better)", pad=10, color=C_TEXT)
     ax1.set_xlabel("Official Day-0 vLLM Speed — TPS (tok/s, B = 1 on H200)")
-    ax1.set_ylabel("AIME 24 / 25 / 26 Accuracy (%)")
-    ax1.set_xlim(xmin, xmax)
-    ax1.set_ylim(61.5, 92.5)
+    ax1.set_ylabel("AIME 24 / 25 / 26 Mean Accuracy (%)")
+    ax1.set_xlim(105.0, 408.0)
+    ax1.set_ylim(62.0, 91.8)
 
-    # ---- Right Panel: Zero-Shot PhD Science (GPQA-Diamond %) vs TPS ----
+    # ---- Right Panel: AIME 24/25/26 (%) vs End-to-End Solve Latency (s/problem, Faster ->) ----
     ax2.grid(True, color=C_GRID, linewidth=0.9, zorder=0)
     ax2.set_axisbelow(True)
 
     ax2.plot(
-        x_st, y_st_gpqa, "--o", color=C_STOCK, lw=2.3, ms=8.5,
-        markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=3,
+        lat_st, y_st, "--o", color=C_STOCK, lw=2.2, ms=8.2,
+        markerfacecolor="#FFFFFF", markeredgewidth=2.0, zorder=3,
     )
     ax2.plot(
-        x_ou_gpqa, y_ou_gpqa, "-o", color=C_HERO, lw=3.2, ms=9.5, zorder=5,
+        lat_ou, y_ou, "-o", color=C_HERO, lw=3.2, ms=9.6, zorder=5,
+    )
+    ax2.scatter(
+        lat_fa[0:2], y_fa[0:2], marker="D", s=86, color=C_TEAL, edgecolor="#FFFFFF", lw=1.3, zorder=6,
     )
 
-    st_offsets_gpqa = (
-        [(0.0, -1.65, "center", "top"), (-6.0, -1.6, "right", "top"), (0.0, -1.65, "center", "top")]
-        if n_gpqa >= 3
-        else [(0.0, 1.2, "center", "bottom"), (-6.0, -1.6, "right", "top"), (0.0, -1.65, "center", "top")]
-    )
-    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_st, y_st_gpqa, st_p_names, st_offsets_gpqa):
-        ax2.text(xv + ox, yv + oy, f"Stock {pn}\n({xv:.0f}, {yv:.1f}%)",
-                 ha=ha_v, va=va_v, fontsize=9.0, fontweight="bold", color=C_STOCK)
+    st_off_lat = [
+        (0.0, -1.55, "center", "top"),    # Stock P=4 (~84.0s)
+        (5.2, -1.35, "right", "top"),     # Stock P=3 (~67.7s)
+        (1.8, -1.25, "right", "top"),     # Stock P=2 (~52.2s)
+        (0.0, -1.65, "center", "top"),    # Stock P=1 (~45.0s)
+    ]
+    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(lat_st, y_st, st_names, st_off_lat):
+        ax2.text(xv + ox, yv + oy, f"Stock {pn}\n({xv:.1f}s, {yv:.2f}%)",
+                 ha=ha_v, va=va_v, fontsize=8.7, fontweight="bold", color=C_STOCK)
 
-    ou_offsets_gpqa = (
-        [(-4.0, 1.35, "left", "bottom"), (8.0, 0.95, "left", "bottom"), (4.0, 1.25, "left", "bottom")]
-        if n_gpqa >= 3
-        else [(0.0, 1.35, "center", "bottom"), (4.0, 1.25, "left", "bottom")]
-    )
-    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(x_ou_gpqa, y_ou_gpqa, p_ou_gpqa, ou_offsets_gpqa):
-        ax2.text(xv + ox, yv + oy, f"Loop-2D {pn}\n({xv:.0f}, {yv:.2f}%)",
-                 ha=ha_v, va=va_v, fontsize=9.3, fontweight="bold", color=C_HERO_DARK)
+    ou_off_lat = [
+        (2.2, 1.15, "center", "bottom"),   # Loop-2D P=3 (~63.7s, 88.61%)
+        (1.0, 1.25, "center", "bottom"),   # Loop-2D P=2 (~52.7s, 87.36%)
+        (-2.8, 1.25, "center", "bottom"),  # Loop-2D P=1 (~38.6s, 83.75%)
+    ]
+    for xv, yv, pn, (ox, oy, ha_v, va_v) in zip(lat_ou, y_ou, ou_names, ou_off_lat):
+        ax2.text(xv + ox, yv + oy, f"Loop-2D {pn}\n({xv:.1f}s, {yv:.2f}%)",
+                 ha=ha_v, va=va_v, fontsize=9.1, fontweight="bold", color=C_HERO_DARK)
 
     ax2.annotate(
-        "", xy=(vb["ours_tps"][0] + 1.5, vb["ours_gpqa"][0] - 0.55),
-        xytext=(vb["stock_tps"][0] - 1.5, vb["stock_gpqa"][0] + 0.55),
-        arrowprops=dict(arrowstyle="->", color=C_HERO, lw=2.0, ls="-"),
+        "Zero-ws P=2\n(51.0s, 86.39%)", xy=(lat_fa[1], y_fa[1]), xytext=(43.2, 89.2),
+        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_TEAL,
+        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.3),
     )
-    mid_x2 = 0.5 * (vb["ours_tps"][0] + vb["stock_tps"][0]) + 6.0
-    mid_y2 = 0.5 * (vb["ours_gpqa"][0] + vb["stock_gpqa"][0]) + 0.3
-    ax2.text(mid_x2, mid_y2, "+9.9% GPQA\n(95.5% TPS)", ha="left", va="center",
-             fontsize=9.2, fontweight="bold", color=C_HERO)
+    ax2.annotate(
+        "672 B P=3\n(66.4s, 87.92%)", xy=(lat_fa[0], y_fa[0]), xytext=(71.5, 79.6),
+        ha="center", va="top", fontsize=8.5, fontweight="bold", color=C_TEAL,
+        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.3),
+    )
 
-    ax2.set_title("(B) Zero-Shot PhD Science: GPQA-Diamond", pad=10, color=C_TEXT)
-    ax2.set_xlabel("Official Day-0 vLLM Speed — TPS (tok/s, B = 1 on H200)")
-    ax2.set_ylabel("GPQA-Diamond Accuracy (%)")
-    ax2.set_xlim(xmin, xmax)
-    ax2.set_ylim(47.5, 80.5)
+    p1_lat_st = vb["stock_aime_tok"][0] / vb["stock_tps"][0]
+    p1_lat_ou = vb["ours_aime_tok"][0] / vb["ours_tps"][0]
+    ax2.annotate(
+        "", xy=(p1_lat_ou + 0.6, vb["ours_aime"][0] - 0.55),
+        xytext=(p1_lat_st - 0.6, vb["stock_aime"][0] + 0.55),
+        arrowprops=dict(arrowstyle="->", color=C_HERO, lw=2.1),
+    )
+    ax2.text(
+        0.5 * (p1_lat_ou + p1_lat_st) - 1.5,
+        0.5 * (vb["ours_aime"][0] + vb["stock_aime"][0]) - 0.3,
+        "+17.1% AIME &\n1.22× faster solve",
+        ha="left", va="center", fontsize=9.0, fontweight="bold", color=C_HERO,
+        bbox=dict(boxstyle="round,pad=0.22", fc="#EFF6FF", ec=C_HERO, lw=0.9),
+    )
+
+    ax2.set_title("(B) Accuracy vs. End-to-End Solve Time (Higher & Right is Faster)", pad=10, color=C_TEXT)
+    ax2.set_xlabel("Mean Wall-Clock Solve Time per AIME Problem (seconds, Faster →)")
+    ax2.set_ylabel("AIME 24 / 25 / 26 Mean Accuracy (%)")
+    ax2.set_xlim(92.0, 28.0)
+    ax2.set_ylim(62.0, 91.8)
 
     fig.legend(
-        handles=[l_ou, l_st],
-        loc="upper center", bbox_to_anchor=(0.5, 0.875), ncol=2,
-        frameon=True, facecolor="#F8FAFC", edgecolor=C_GRID, fontsize=10.2,
+        handles=[l_ou, l_fa, l_st],
+        loc="upper center", bbox_to_anchor=(0.5, 0.875), ncol=3,
+        frameon=True, facecolor="#F8FAFC", edgecolor=C_GRID, fontsize=9.2,
     )
 
     out_path = out_dir / "fig0_hero_accuracy_vs_tps.png"
@@ -842,7 +889,9 @@ def make_fig0(out_dir: Path) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="Generate all 7 publication figures for 2D-AttnRes")
     p.add_argument("--out-dir", type=Path, default=Path("assets"))
+    p.add_argument("--dpi", type=int, default=300)
     args = p.parse_args()
+    plt.rcParams["savefig.dpi"] = int(args.dpi)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     make_fig0(args.out_dir)

@@ -210,14 +210,10 @@ def test_exact_production_parameter_counts() -> None:
     with torch.device("meta"):
         m_p1 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=1), mode="attnres_2d", attn_backend="eager")
         m_p2 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d", attn_backend="eager")
-        m_p3 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=3), mode="attnres_2d", attn_backend="eager")
-        m_pure_p1 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=1), mode="attnres_2d_pure", attn_backend="eager")
-        m_pure_p2 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=2), mode="attnres_2d_pure", attn_backend="eager")
+        m_p3 = AttnRes2DLoopedMoE(Inkling2Config(loop_num_passes=3), mode="attnres_2d_grid", attn_backend="eager")
     assert m_p1.count_added_params() == 2448, f"Expected 2,448 scalars at P=1, got {m_p1.count_added_params()}"
     assert m_p2.count_added_params() == 2520, f"Expected 2,520 scalars at P=2, got {m_p2.count_added_params()}"
-    assert m_p3.count_added_params() == 2592, f"Expected 2,592 scalars at P=3, got {m_p3.count_added_params()}"
-    assert m_pure_p1.count_added_params() == 2352, f"Expected 2,352 scalars for Pure 1xD P=1, got {m_pure_p1.count_added_params()}"
-    assert m_pure_p2.count_added_params() == 2424, f"Expected 2,424 scalars for Pure 1xD P=2, got {m_pure_p2.count_added_params()}"
+    assert m_p3.count_added_params() == 7104, f"Expected 7,104 scalars at P=3, got {m_p3.count_added_params()}"
 
     # 2. Dense Qwen3-4B (36 layers, D=2560)
     cfg_q4b = DenseConfig(
@@ -226,7 +222,9 @@ def test_exact_production_parameter_counts() -> None:
     )
     with torch.device("meta"):
         m_q4b = AttnRes2DDense(DenseForCausalLM(cfg_q4b), mode="attnres_2d")
+        m_q4b_tr = AttnRes2DDense(DenseForCausalLM(cfg_q4b), mode="orig_tr")
     assert m_q4b.count_added_params() == 189956, f"Expected 189,956 params on Qwen3-4B, got {m_q4b.count_added_params()}"
+    assert m_q4b_tr.count_added_params() == 2776, f"Expected 2,776 params on Qwen3-4B Original TR, got {m_q4b_tr.count_added_params()}"
 
 
 def test_shift_carry_and_docstarts() -> None:
@@ -239,6 +237,80 @@ def test_shift_carry_and_docstarts() -> None:
     assert torch.equal(s[0, 4], h[0, 3])
     pos = docstarts_to_position_ids(doc)
     assert pos.tolist() == [[0, 1, 2, 0, 1, 2]]
+
+
+def test_core_only_half_model_jacobi_surgical_export_and_packer() -> None:
+    import json
+    import tempfile
+    from unittest.mock import patch
+    from scripts import export_surgical_minimal, pack_sft_data
+
+    # 1. Exact 0.00e+00 equivalence of Core-Only Half-Model Jacobi vs full-pass Jacobi
+    m_full = _make_toy_moe(loop_passes=2)
+    with torch.no_grad():
+        m_full.g_h_core_att.normal_(std=0.25)
+        m_full.g_h_core_mlp.normal_(std=0.20)
+        m_full.g_h_msg0.normal_(std=0.30)
+        m_full.g_h_msg_pool.normal_(std=0.20)
+    x = torch.randint(0, 96, (2, 10))
+    doc = torch.zeros_like(x, dtype=torch.bool)
+    doc[:, 0] = True
+    doc[:, 5] = True
+    with torch.no_grad():
+        m_full.core_only_jacobi = False
+        l_full = m_full.forward_multipass(x, passes=4, backprop_last=2, doc_start_mask=doc)["logits"]
+        m_full.core_only_jacobi = True
+        l_half = m_full.forward_multipass(x, passes=4, backprop_last=2, doc_start_mask=doc)["logits"]
+    assert float((l_full - l_half).abs().max().item()) == 0.0, "Core-Only Half-Model Jacobi must have 0.00e+00 error!"
+
+    # 2. Surgical Minimalist Exporter presets (480B, 96B, 144B, 672B)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        for preset, lp, exp_scalars in [("p1_120s", 1, 120), ("p2_24s", 2, 24), ("p3_36s", 3, 36), ("p3_168s", 3, 168)]:
+            src_pt = td_p / f"src_{preset}.pt"
+            dst_pt = td_p / f"dst_{preset}.pt"
+            st = {
+                "g_h_pre_att": torch.ones(5),
+                "g_h_pre_mlp": torch.ones(6),
+                "g_h_core_att": torch.ones(12, lp) * 0.1,
+                "g_h_core_mlp": torch.ones(12, lp) * 0.1,
+                "g_h_post_att": torch.ones(6),
+                "g_h_post_mlp": torch.ones(6),
+                "g_h_final": torch.tensor(0.2),
+                "g_h_msg0": torch.ones(12, 4) * 0.1,
+                "g_h_msg0_pool": torch.ones(12, 4) * 0.35,
+                "theta_lambda": torch.zeros(lp, 2304) if lp > 1 else torch.zeros(2304),
+            }
+            if lp > 1:
+                st["g_h_msg_pool"] = torch.ones(12, lp - 1, 4) * 0.1
+            torch.save({"mode": "attnres_2d", "loop_num_passes": lp, "attnres_2d_state": st}, src_pt)
+            with patch.object(sys, "argv", ["export_surgical_minimal.py", "--src", str(src_pt), "--dst", str(dst_pt), "--preset", preset]):
+                export_surgical_minimal.main()
+            out_obj = torch.load(dst_pt, map_location="cpu", weights_only=False)
+            assert out_obj["trainable_added_params"] == exp_scalars, f"{preset}: got {out_obj['trainable_added_params']}"
+
+        # 3. End-to-end JSONL SFT packing + benchmark decontamination roundtrip
+        bench_dir = td_p / "benches"
+        bench_dir.mkdir()
+        leaked_q = "Find the number of ordered pairs of integers satisfying x^2 + y^2 = 2026 in modular arithmetic."
+        (bench_dir / "aime26.jsonl").write_text(json.dumps({"id": "a26_1", "problem": leaked_q, "answer": "42"}) + "\n")
+        raw_jsonl = td_p / "raw_sft.jsonl"
+        rows = [
+            {"messages": [{"role": "user", "content": leaked_q}, {"role": "assistant", "content": "Leaked \\boxed{42}"}]},
+            {"messages": [{"role": "user", "content": "Compute 12 + 30."}, {"role": "assistant", "content": "Step 1: 42. \\boxed{42}"}]},
+            {"messages": [{"role": "user", "content": "Solve 3x = 15."}, {"role": "assistant", "content": "x = 5. \\boxed{5}"}]},
+            {"messages": [{"role": "user", "content": "Factor x^2 - 9."}, {"role": "assistant", "content": "(x-3)(x+3)."}]},
+        ]
+        raw_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        packed_dir = td_p / "packed"
+        with patch.object(sys, "argv", [
+            "pack_sft_data.py", "--input-jsonl", str(raw_jsonl), "--out-dir", str(packed_dir),
+            "--mock-vocab", "96", "--seq-len", "64", "--val-ratio", "0.34",
+            "--decontaminate-bench-dir", str(bench_dir),
+        ]):
+            pack_sft_data.main()
+        manifest = json.loads((packed_dir / "packing_manifest.json").read_text())
+        assert manifest["removed_contaminated"] == 1 and manifest["kept_documents"] == 3
 
 
 if __name__ == "__main__":

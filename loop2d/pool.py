@@ -1,19 +1,16 @@
 """Core mathematical primitives for 2D-AttnRes (Matrix-Free Unified 2D Residual Pool).
 
 Everything in 2D-AttnRes reduces to two clean operations at zero extra KV cache (+0 B KV),
-zero D×D projection matrices, and 100% standard AdamW optimization:
+zero D x D projection matrices, and 100% standard AdamW optimization:
 
 1. **Unified 2D-AttnRes Read** (`attnres_2d_pool` / `attnres_2d_anchored_pool` / `attnres_2d_simple_pool`):
    Every sublayer attends via one shared RMSNorm-key softmax over:
-       [vertical depth blocks of token t]  ∪  [H_{t-1} from 3L/4 of token t-1]
+       [vertical depth blocks of token t]  +  [H_{t-1} from 3L/4 of token t-1]
    with a zero-initialized scalar gate guaranteeing exact 0.00e+00 bit-identity at step 0
    and O(1) non-vanishing gradients from the very first backward pass.
 
-2. **1-Line Contractive Write at 3L/4** (`update_contractive_carry` / `update_lerp_carry_*`):
-   - Static multi-timescale gate λ:
+2. **1-Line Contractive Write at 3L/4** (`update_contractive_carry`):
        H_t = RMSNorm(sigmoid(theta_lambda) * H_{t-1} + RMSNorm(u_{3L/4}(t)))
-   - Content-gated 1-gate convex Lerp scan:
-       H_t = (1 - beta_t) * H_{t-1} + beta_t * RMSNorm(u_{3L/4}(t))
    Strict spectral contraction (< 1) guarantees dead-flat K=4 -> K=8 -> K=inf fixed-point
    convergence during parallel Jacobi training and unbounded autoregressive decoding.
 """
@@ -23,7 +20,6 @@ import math
 import os
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 _RBA_FUSED_RMSNORM = os.environ.get("RBA_FUSED_RMSNORM", "1").strip() != "0"
@@ -37,84 +33,6 @@ def rmsnorm_unweighted(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     if _RBA_FUSED_RMSNORM and _HAS_TORCH_RMS_NORM and x.is_cuda:
         return F.rms_norm(xf, (xf.shape[-1],), None, eps).to(dt)
     return (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)).to(dt)
-
-
-def exact_parallel_vector_scan(
-    log_a: torch.Tensor,
-    b: torch.Tensor,
-    doc_start_mask: torch.Tensor | None = None,
-    chunk_size: int = 128,
-) -> torch.Tensor:
-    """Exact 2-level vectorized parallel associative scan for `h_t = a_t * h_{t-1} + b_t` in fp32.
-
-    Args:
-        log_a: Log retention gates `(B, T, H) <= 0`.
-        b: Scaled write inputs `(B, T, H, D_v)`.
-        doc_start_mask: Optional `(B, T)` boolean mask resetting carry `h_{t-1} <- 0` at doc starts.
-        chunk_size: Intra-chunk vectorization width (default 128).
-
-    Returns:
-        Exact scanned states `(B, T, H, D_v)` in fp32.
-    """
-    B, T, H, Dv = b.shape
-    bf = b.float()
-    if doc_start_mask is not None:
-        rst = doc_start_mask.bool().clone()
-        rst[:, 0] = True
-    else:
-        rst = torch.zeros(B, T, dtype=torch.bool, device=b.device)
-        rst[:, 0] = True
-
-    # Zero log_a at reset positions so cumsum only sums finite O(1) floats (zero fp32 cancellation!)
-    la = log_a.float().masked_fill(rst.unsqueeze(-1), 0.0)
-
-    if T <= chunk_size:
-        idx = torch.arange(T, device=b.device)
-        seg = rst.long().cumsum(dim=1)
-        valid = (idx[None, :, None] >= idx[None, None, :]) & (seg[:, :, None] == seg[:, None, :])
-        p = torch.cumsum(la, dim=1)
-        diff = (p.unsqueeze(2) - p.unsqueeze(1)).masked_fill(~valid.unsqueeze(-1), -1e30).clamp(min=-80.0, max=0.0)
-        w = torch.exp(diff).masked_fill(~valid.unsqueeze(-1), 0.0)
-        return torch.einsum("btsh,bshv->bthv", w, bf)
-
-    rem = T % chunk_size
-    pad = (chunk_size - rem) if rem != 0 else 0
-    if pad > 0:
-        la_p = F.pad(la, (0, 0, 0, pad), value=0.0)
-        bf_p = F.pad(bf, (0, 0, 0, 0, 0, pad), value=0.0)
-        rst_p = F.pad(rst, (0, pad), value=False)
-    else:
-        la_p, bf_p, rst_p = la, bf, rst
-
-    Tp = la_p.shape[1]
-    nc = Tp // chunk_size
-    la_c = la_p.view(B, nc, chunk_size, H)
-    bf_c = bf_p.view(B, nc, chunk_size, H, Dv)
-    rst_c = rst_p.view(B, nc, chunk_size)
-
-    idx = torch.arange(chunk_size, device=b.device)
-    seg_c = rst_c.long().cumsum(dim=2)
-    valid = (idx[None, None, :, None] >= idx[None, None, None, :]) & (seg_c[:, :, :, None] == seg_c[:, :, None, :])
-    p_c = torch.cumsum(la_c, dim=2)
-    diff = (p_c.unsqueeze(3) - p_c.unsqueeze(2)).masked_fill(~valid.unsqueeze(-1), -1e30).clamp(min=-80.0, max=0.0)
-    w = torch.exp(diff).masked_fill(~valid.unsqueeze(-1), 0.0)
-    local_out = torch.einsum("bnijh,bnjhv->bnihv", w, bf_c)
-
-    chunk_log_a = p_c[:, :, -1, :]
-    chunk_rst = rst_c.any(dim=2)
-    chunk_b = local_out[:, :, -1, :, :]
-
-    chunk_ends = exact_parallel_vector_scan(chunk_log_a, chunk_b, doc_start_mask=chunk_rst, chunk_size=chunk_size)
-
-    prev_ends = torch.zeros_like(chunk_ends)
-    prev_ends[:, 1:] = chunk_ends[:, :-1]
-
-    no_rst_yet = (seg_c == 0).unsqueeze(-1)
-    log_scale = p_c.masked_fill(~no_rst_yet, -1e30).clamp(min=-80.0, max=0.0)
-    scale = torch.exp(log_scale).masked_fill(~no_rst_yet, 0.0)
-
-    out_c = local_out + scale.unsqueeze(-1) * prev_ends.unsqueeze(2)
-    return out_c.reshape(B, Tp, H, Dv)[:, :T]
 
 
 def attnres_2d_pool(
@@ -260,58 +178,6 @@ def update_contractive_carry(
         lam = torch.sigmoid(theta_lambda.float())
         z = lam * h_prev.float() + u_hat
         return rmsnorm_unweighted(z, eps).to(h_prev.dtype)
-
-
-def init_lerp_gate_linear(dim: int, vec_heads: int = 16, low_retain: float = 0.50, high_retain: float = 0.96) -> nn.Linear:
-    """Initialize 1-gate convex Lerp projection `beta_t = sigmoid(W_beta u_hat + b_beta)`."""
-    proj = nn.Linear(dim, vec_heads, bias=True, dtype=torch.float32)
-    nn.init.zeros_(proj.weight)
-    with torch.no_grad():
-        retain = torch.linspace(low_retain, high_retain, vec_heads, dtype=torch.float32)
-        # 1 - beta = retain  =>  beta = 1 - retain  =>  logit(beta) = log((1 - retain) / retain)
-        proj.bias.copy_(torch.log((1.0 - retain) / retain))
-    return proj
-
-
-def update_lerp_carry_step(
-    h_prev: torch.Tensor,
-    write_signal: torch.Tensor,
-    w_beta: nn.Linear,
-    vec_heads: int,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Single-token 1-gate convex Lerp update: `H_t = (1 - beta_t) * H_{t-1} + beta_t * RMSNorm(u_t)`."""
-    B, T, D = write_signal.shape
-    dv = D // vec_heads
-    with torch.amp.autocast(device_type=write_signal.device.type, enabled=False):
-        u_hat = rmsnorm_unweighted(write_signal.float(), eps)
-        logits = F.linear(u_hat, w_beta.weight.float(), w_beta.bias.float())
-        beta = torch.sigmoid(logits).unsqueeze(-1)
-        hp = h_prev.float().view(B, T, vec_heads, dv)
-        up = u_hat.view(B, T, vec_heads, dv)
-        return ((1.0 - beta) * hp + beta * up).reshape(B, T, D).to(h_prev.dtype)
-
-
-def update_lerp_carry_parallel(
-    write_signal: torch.Tensor,
-    w_beta: nn.Linear,
-    vec_heads: int,
-    doc_start_mask: torch.Tensor | None = None,
-    eps: float = 1e-6,
-    out_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """Parallel exact 2-level scan for `H_t = (1 - beta_t) * H_{t-1} + beta_t * RMSNorm(u_t)`."""
-    B, T, D = write_signal.shape
-    dv = D // vec_heads
-    dt = out_dtype if out_dtype is not None else write_signal.dtype
-    with torch.amp.autocast(device_type=write_signal.device.type, enabled=False):
-        u_hat = rmsnorm_unweighted(write_signal.float(), eps)
-        logits = F.linear(u_hat, w_beta.weight.float(), w_beta.bias.float())
-        log_retain = F.logsigmoid(-logits)
-        beta = torch.sigmoid(logits).unsqueeze(-1)
-        b_in = beta * u_hat.view(B, T, vec_heads, dv)
-        h_scan = exact_parallel_vector_scan(log_retain, b_in, doc_start_mask=doc_start_mask)
-        return h_scan.reshape(B, T, D).to(dt)
 
 
 def init_multiscale_lambda_logits(

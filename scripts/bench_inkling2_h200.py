@@ -56,7 +56,7 @@ def verify_split_kv_parity(device: torch.device) -> dict[str, float]:
         eos_token_id=254,
         pad_token_id=255,
     )
-    model = AttnRes2DLoopedMoE(cfg, mode="attnres_2d_lerp", vec_heads=4, attn_backend="eager").to(
+    model = AttnRes2DLoopedMoE(cfg, mode="attnres_2d", attn_backend="eager").to(
         device=device, dtype=torch.bfloat16
     ).eval()
     for n, p in model.named_parameters():
@@ -65,7 +65,7 @@ def verify_split_kv_parity(device: torch.device) -> dict[str, float]:
                 p.fill_(1.0)
             elif p.ndim >= 2:
                 torch.nn.init.normal_(p, mean=0.0, std=0.02)
-        elif p.dtype == torch.float32 and (n.startswith("g_h_") or n == "w_beta.weight"):
+        elif p.dtype == torch.float32 and n.startswith("g_h_"):
             p.normal_(mean=0.0, std=0.15)
 
     B, prefill_T, steps = 4, 320, 6  # 320 > rel_extent=128 exercises split-KV prefix + tail + sink!
