@@ -183,7 +183,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
 
         # Deterministic non-overlapping label placement in normalized panel coordinates
-        xlo, xhi = 178.0, 405.0
+        xlo, xhi = 178.0, 426.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
         all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st] + [
@@ -203,11 +203,11 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
                     ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.025)
                     oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.025)
                     if ox > 0 and oy > 0:
-                        pen += 5000.0 * ox * oy
-                # Penalize covering any plotted marker
+                        pen += 8000.0 * ox * oy
+                # Strongly penalize covering any plotted marker
                 for px, py in all_pts_norm:
-                    if (b0 - 0.025) <= px <= (b2 + 0.025) and (b1 - 0.03) <= py <= (b3 + 0.03):
-                        pen += 400.0
+                    if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
+                        pen += 6000.0
                 # Mild preference for staying close to target offset
                 pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 20.0
                 if pen < best_pen:
@@ -248,12 +248,12 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
             ours_cands_high = [
-                (0.15, 0.12), (-0.16, 0.13), (0.04, 0.14), (0.20, 0.08),
-                (-0.20, -0.16), (0.16, -0.16), (-0.16, -0.22),
+                (0.02, 0.14), (0.14, 0.13), (-0.15, 0.14), (0.16, 0.04),
+                (-0.18, -0.16), (0.14, -0.16), (-0.16, -0.22),
             ]
             ours_cands_low = [
-                (0.16, -0.16), (-0.18, -0.16), (0.16, 0.13), (-0.18, 0.14),
-                (0.04, 0.15), (-0.25, 0.02), (-0.16, -0.24),
+                (0.14, -0.16), (-0.16, -0.16), (0.04, 0.15), (0.14, 0.13),
+                (-0.16, 0.14), (-0.22, 0.02), (-0.16, -0.24),
             ]
             for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68

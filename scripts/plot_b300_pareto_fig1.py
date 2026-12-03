@@ -230,19 +230,19 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     p1_dir = "eval_b300_true_p1_2d_comp_v2" if (runs_dir and (runs_dir / "eval_b300_true_p1_2d_comp_v2" / "summary.json").is_file()) else "eval_b300_true_p1_2d_comp"
     flagship_candidates = [
         (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
-        (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (315.0, 90.8), C_GREEN, "*"),
-        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (398.0, 81.8), C_GREEN, "*"),
+        (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (313.0, 90.9), C_GREEN, "*"),
+        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (399.0, 80.2), C_GREEN, "*"),
     ]
     cartridge_candidates = [
-        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (376.0, 86.8)),
-        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (292.0, 75.5)),
+        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (385.0, 88.0)),
+        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (388.0, 84.7)),
     ]
 
     fl_pts = []
     for subdir, lbl, tps, (lx, ly), col, mk in flagship_candidates:
         res_f = _load_aime_mean_and_pooled(runs_dir, subdir)
         if res_f is not None:
-            eff_ly = max(res_f[0] + 8.2, 81.5) if "P=1" in lbl else ly
+            eff_ly = max(res_f[0] + 6.7, 80.0) if "P=1" in lbl else ly
             fl_pts.append((tps, res_f[0], res_f[1], lbl, lx, eff_ly))
     if fl_pts:
         fl_pts.sort(key=lambda t: t[0])
