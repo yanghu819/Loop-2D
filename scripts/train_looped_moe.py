@@ -676,13 +676,14 @@ def main() -> None:
         global_attn_subs = [
             ".self_attn.",
             ".attn_sconv.",
+            ".post_attention_convolution.",
             ".q_input_layernorm.",
             ".k_input_layernorm.",
             ".v_input_layernorm.",
             ".attention_input.",
         ]
         if max_loop_passes >= 2:
-            global_attn_subs.extend([".k_message_gate.", ".v_message_gate."])
+            global_attn_subs.extend([".q_message_gate.", ".k_message_gate.", ".v_message_gate."])
         for raw_name, param in wrap.named_parameters():
             cname = wrapped_to_clean_key(raw_name)
             if args.freeze_moe_experts and ".mlp.experts." in cname:
