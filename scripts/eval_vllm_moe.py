@@ -74,6 +74,8 @@ def run_worker(args: argparse.Namespace) -> None:
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"l2d_veval_r{args.rank}_"))
     try:
+        if (not args.stock) and (not args.carry_cut) and args.prefill_passes < 2 and os.environ.get("LOOP2D_FORCE_PF1", "0") != "1":
+            args.prefill_passes = 2
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         os.environ["LOOP2D_PREFILL_PASSES"] = str(args.prefill_passes)
         if args.carry_cut:
