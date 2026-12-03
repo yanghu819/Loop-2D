@@ -118,7 +118,8 @@ case "$SUITE" in
       --data "$INKLING_ROOT/data/eval_official_exact" \
       --output "$OUT_ROOT/official_single/$LABEL" \
       --benches gpqa_diamond_high graphwalks_bfs_256k mrcr_8n_256k_512k \
-      --n-samples 4 --temperature 1.0 --top-p 1.0 --concurrency 16 --seed 42
+      --n-samples 4 --temperature 1.0 --top-p 1.0 --concurrency 32 --seed 42 \
+      --max-new-tokens-map "graphwalks_bfs_256k=196608,gpqa_diamond_high=131072,mrcr_8n_256k_512k=131072"
     clean_ports "0 1 2 3 4 5 6 7"
     ;;
 
