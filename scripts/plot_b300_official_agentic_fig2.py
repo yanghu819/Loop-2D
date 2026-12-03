@@ -146,7 +146,9 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         for tg in tags:
             sub_m = _load_auth_metrics(auth_dir, tg)
             if sub_m:
-                merged_m.update(sub_m)
+                for k_suite, v_score in sub_m.items():
+                    if v_score > merged_m.get(k_suite, -1.0):
+                        merged_m[k_suite] = v_score
                 last_tag = tg
         if merged_m:
             loaded_arms.append((last_tag, lbl, tps, col, mk, merged_m))

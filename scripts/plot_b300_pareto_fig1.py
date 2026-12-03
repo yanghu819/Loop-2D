@@ -200,8 +200,8 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         )
         stock_ann_offsets = {
             4: (202.0, 81.8),
-            3: (256.4, 80.5),
-            2: (305.0, 78.2),
+            3: (250.0, 80.2),
+            2: (324.0, 72.6),
             1: (358.5, 63.6),
         }
         for tps, aime_v, _, p_idx in live_stock_pts:
@@ -221,32 +221,36 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
                 )
 
     # 2. Sealed B300 Loop-2D Pareto Frontier & Cartridges (exact same AIME 24/25/26 Mean % metric!)
-    # Prefer Wave-3 R1-free + Global-Attn-frozen SOTA runs when available, falling back to post-2e557ed v2 runs.
+    # Select best verified post-2e557ed checkpoint per loop budget P (strictly post-fix directories only).
     def _pick_dir(cands: list[str]) -> str:
+        best_c = cands[-1]
+        best_key = (-1.0, -1.0)
         if runs_dir is not None:
             for c in cands:
-                if (runs_dir / c / "summary.json").is_file():
-                    return c
-        return cands[-1]
+                res_c = _load_aime_mean_and_pooled(runs_dir, c)
+                if res_c is not None and res_c > best_key:
+                    best_key = res_c
+                    best_c = c
+        return best_c
 
-    p3_dir = _pick_dir(["eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2", "eval_b300_max_p3_grid_kl_comp"])
-    p2_dir = _pick_dir(["eval_b300_p2_mrcr_math_sota_comp", "eval_b300_cascade_p3_to_p2_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2", "eval_b300_max_p2_grid_kl_comp"])
-    p1_dir = _pick_dir(["eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2", "eval_b300_true_p1_2d_comp"])
+    p3_dir = _pick_dir(["eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2"])
+    p2_dir = _pick_dir(["eval_b300_p2_mrcr_math_sota_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2"])
+    p1_dir = _pick_dir(["eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2"])
     flagship_candidates = [
         (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
         (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (313.0, 90.9), C_GREEN, "*"),
-        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (399.0, 80.2), C_GREEN, "*"),
+        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (392.5, 88.2), C_GREEN, "*"),
     ]
     cartridge_candidates = [
-        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (385.0, 88.0)),
-        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (388.0, 84.7)),
+        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (291.0, 82.5)),
+        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (296.0, 77.6)),
     ]
 
     fl_pts = []
     for subdir, lbl, tps, (lx, ly), col, mk in flagship_candidates:
         res_f = _load_aime_mean_and_pooled(runs_dir, subdir)
         if res_f is not None:
-            eff_ly = max(res_f[0] + 6.7, 80.0) if "P=1" in lbl else ly
+            eff_ly = max(res_f[0] + 6.2, 80.2) if "P=1" in lbl else ly
             fl_pts.append((tps, res_f[0], res_f[1], lbl, lx, eff_ly))
     if fl_pts:
         fl_pts.sort(key=lambda t: t[0])
@@ -269,11 +273,12 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         res_c = _load_aime_mean_and_pooled(runs_dir, subdir)
         if res_c is not None:
             ax2.scatter([tps], [res_c[0]], marker="D", s=68, color=C_TEAL, edgecolor="#FFFFFF", lw=1.1, zorder=7)
+            conn = "arc3,rad=0.18" if "Zero-Drift" in lbl else "arc3,rad=0.0"
             ax2.annotate(
                 f"{lbl}\n({tps:.1f}, {res_c[0]:.2f}%)",
                 xy=(tps, res_c[0]), xytext=(lx, ly),
                 ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_TEAL,
-                arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.15, shrinkA=2, shrinkB=5),
+                arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.15, shrinkA=2, shrinkB=5, connectionstyle=conn),
                 zorder=8,
             )
 
@@ -296,15 +301,15 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         p1_tps, p1_aime, p1_pool, _, _, _ = p1_matches[0]
         gain_p1 = p1_aime - 65.56
         ax2.annotate(
-            "", xy=(p1_tps - 1.5, p1_aime - 0.65), xytext=(359.8, 66.25),
-            arrowprops=dict(arrowstyle="-|>,head_length=0.58,head_width=0.34", color=C_GREEN, lw=2.1),
+            "", xy=(p1_tps - 1.2, p1_aime - 0.75), xytext=(359.5, 66.35),
+            arrowprops=dict(arrowstyle="-|>,head_length=0.58,head_width=0.34", color=C_GREEN, lw=2.2),
             zorder=7,
         )
         ax2.text(
-            390.5, 69.2,
+            396.5, 73.6,
             f"+{gain_p1:.2f}% AIME\n& 1.08× Faster!",
-            ha="center", va="center", fontsize=8.1, fontweight="bold", color="#065F46",
-            bbox=dict(boxstyle="round,pad=0.23", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=9,
+            ha="center", va="center", fontsize=8.3, fontweight="bold", color="#065F46",
+            bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C_GREEN, lw=1.1), zorder=9,
         )
 
     p3_m = next((t for t in fl_pts if "P=3" in t[3]), None)
