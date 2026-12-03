@@ -235,7 +235,7 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     p3_dir = _pick_dir(["eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2"])
     p2_dir = _pick_dir(["eval_b300_p2_mrcr_math_sota_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2"])
-    p1_dir = _pick_dir(["eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2"])
+    p1_dir = _pick_dir(["eval_b300_p1_frontier_s4_pf4_comp", "eval_b300_p1_frontier_s3_pf4_comp", "eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2"])
     flagship_candidates = [
         (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
         (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (313.0, 90.9), C_GREEN, "*"),
@@ -259,7 +259,12 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
             linestyle="-", marker="*", color=C_GREEN, lw=3.0, ms=14.0, zorder=8,
         )
         for tps, aime_v, pool_v, lbl, lx, ly in fl_pts:
-            extra_tag = " (> Stock P=3!)" if ("P=2" in lbl and aime_v > 85.83) else ""
+            if "P=3" in lbl and aime_v > 87.22:
+                extra_tag = " (> Stock P=4!)"
+            elif "P=2" in lbl and aime_v > 85.83:
+                extra_tag = " (> Stock P=3!)"
+            else:
+                extra_tag = ""
             ax2.annotate(
                 f"{lbl}{extra_tag}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pooled)\n@ {tps:.1f} tok/s",
                 xy=(tps, aime_v), xytext=(lx, ly),
@@ -319,7 +324,8 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     if p2_m is not None:
         box_lines.append(f"• Loop-2D P=2: {p2_m[1]:.2f}% AIME ({p2_m[2]:.2f}% Pooled) > Stock P=3 at 1.29× TPS")
     if p3_m is not None:
-        box_lines.append(f"• Loop-2D P=3: {p3_m[1]:.2f}% AIME ({p3_m[2]:.2f}% Pooled); τ² 86.69% > Stock P=4")
+        p3_cmp = "> Stock P=4 at 1.20× TPS" if p3_m[1] > 87.22 else "τ² 86.69% > Stock P=4"
+        box_lines.append(f"• Loop-2D P=3: {p3_m[1]:.2f}% AIME ({p3_m[2]:.2f}% Pooled) {p3_cmp}")
     if p1_m is not None:
         box_lines.append(f"• Loop-2D P=1: {p1_m[1]:.2f}% AIME ({p1_m[2]:.2f}% Pooled) @ 387.0 tok/s (1.08× TPS)")
     ax2.text(
