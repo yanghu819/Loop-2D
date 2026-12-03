@@ -148,10 +148,17 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
         )
 
     # Elastic annotations
-    el_off_a = {1: (1.42, 76.2), 2: (1.72, 88.6), 3: (2.72, 89.6), 4: (3.78, 90.8)}
+    el_off_a = {1: (1.45, 76.2), 2: (1.64, 88.6), 3: (2.64, 89.8), 4: (3.82, 90.8)}
     for p, (yv, _, amc_v) in sorted(elastic_pts.items()):
         lx, ly = el_off_a[p]
-        extra = "\n(> Stock P=3!)" if (p == 2 and yv > 85.83) else (f"\n(+{yv - stock_def[1][0]:.2f}% > P=1)" if p == 1 else "")
+        if p == 2 and yv > 85.83:
+            extra = "\n(> Stock P=3!)"
+        elif p in (3, 4) and yv > 87.22:
+            extra = "\n(> Stock P=4!)"
+        elif p == 1:
+            extra = f"\n(+{yv - stock_def[1][0]:.2f}% > P=1)"
+        else:
+            extra = ""
         ax1.annotate(
             f"Elastic P={p}: {yv:.2f}%{extra}", xy=(p, yv), xytext=(lx, ly),
             ha="center", va="center", fontsize=8.5, fontweight="bold", color=C_ELASTIC_DARK,
@@ -160,7 +167,7 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
         )
 
     # Specialist annotations (compact above/left)
-    sp_off_a = {1: (0.98, 84.8), 2: (2.22, 91.6), 3: (3.15, 92.0)}
+    sp_off_a = {1: (1.14, 85.2), 2: (2.14, 91.8), 3: (3.24, 92.1)}
     for p, (yv, _, _) in sorted(spec_pts.items()):
         lx, ly = sp_off_a[p]
         ax1.annotate(
@@ -212,10 +219,17 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
             arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.15, shrinkA=2, shrinkB=5), zorder=5,
         )
 
-    el_off_b = {1: (1.48, 81.8), 2: (1.68, 92.2), 3: (2.62, 92.5), 4: (3.87, 93.0)}
+    el_off_b = {1: (1.48, 81.8), 2: (1.54, 91.8), 3: (2.64, 92.3), 4: (3.86, 93.1)}
     for p, (_, pv, amc_v) in sorted(elastic_pts.items()):
         lx, ly = el_off_b[p]
-        extra = "\n(AMC23 100%!)" if (p in (2, 4) and amc_v >= 99.99) else (f"\n(+{pv - stock_def[1][1]:.2f}% > P=1)" if p == 1 else "")
+        if p == 3 and pv > 90.96:
+            extra = "\n(> Stock P=4!)"
+        elif p in (2, 4) and amc_v >= 99.99:
+            extra = "\n(AMC23 100%!)"
+        elif p == 1:
+            extra = f"\n(+{pv - stock_def[1][1]:.2f}% > P=1)"
+        else:
+            extra = ""
         ax2.annotate(
             f"Elastic P={p}: {pv:.2f}%{extra}", xy=(p, pv), xytext=(lx, ly),
             ha="center", va="center", fontsize=8.5, fontweight="bold", color=C_ELASTIC_DARK,
@@ -223,7 +237,7 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
             arrowprops=dict(arrowstyle="->", color=C_ELASTIC, lw=1.35, shrinkA=2, shrinkB=6), zorder=9,
         )
 
-    sp_off_b = {1: (0.98, 88.8), 2: (2.22, 93.7), 3: (3.06, 94.1)}
+    sp_off_b = {1: (1.14, 89.2), 2: (2.06, 94.1), 3: (3.24, 94.2)}
     for p, (_, pv, _) in sorted(spec_pts.items()):
         lx, ly = sp_off_b[p]
         ax2.annotate(
