@@ -11,6 +11,7 @@
 #   5. browsecomp      : BrowseComp-Plus (N=830, BM25 + blind Qwen3-32B-FP8 judge, APC ON)
 # ==============================================================================
 set -euo pipefail
+mkdir -p /dev/shm/tmp && export TMPDIR=/dev/shm/tmp
 ulimit -n 65536 2>/dev/null || ulimit -n 16384 2>/dev/null || true
 
 SUITE="${1:?Usage: $0 <official_single|bfcl_v4|tau2_bench|swebench|browsecomp> <LABEL> <MODEL_DIR> <PASSES> [EXTRA_PT] [PLUGIN_MODE:min|full|stock] [PF_PASSES]}"
