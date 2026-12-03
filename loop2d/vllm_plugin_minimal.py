@@ -395,84 +395,119 @@ def register_vllm_plugin() -> bool:
             )
 
         stack[0].copy_(inputs_embeds)
-        num_blocks = 0
-        inputs = pass_msgs = prelude_blocks = prelude_partial = core_end_partial = None
+        pf_passes = int(os.environ.get("LOOP2D_PREFILL_PASSES", "1")) if is_multi_token else 1
+        toff = torch.arange(num_tokens, device=positions.device) if pf_passes > 1 else None
+        same_req_prev = (
+            ((m0.slot_mapping >= 0) & (toff > m0.query_start.to(torch.int64)) & (positions > 0))
+            if (pf_passes > 1 and toff is not None)
+            else None
+        )
+        idx_prev = (toff - 1).clamp_min(0) if (pf_passes > 1 and toff is not None) else None
+        h_init = h_carry.clone() if pf_passes > 1 else h_carry
+        out = core_end_partial = prelude_partial = h_out = None
         aux_hidden_states: list[torch.Tensor] = []
 
-        for visit, (i, pass_idx) in enumerate(visits):
-            looped = pass_idx > 0
-            if i == core.start and not looped:
-                prelude_blocks = num_blocks
-                prelude_partial = stack[num_blocks].clone() if (num_passes > 1 or is_multi_token) else stack[num_blocks]
-            elif i == core.start:
-                assert prelude_blocks is not None and prelude_partial is not None
-                bank = stack[prelude_blocks + 1 : num_blocks + 1].clone()
-                pass_msgs = attn_res_2d_min(bank[:1], bank[1], None, self._l2d_all_msg_q, None, 0.0, True)
-                num_blocks = prelude_blocks
-                stack[num_blocks].copy_(prelude_partial)
-                inputs = attn_res_2d_min(
-                    stack[:num_blocks], prelude_partial, None, self.attn_res.attn_queries[i - 1],
-                    None, 0.0, True, h_carry=h_carry, gamma_h=self._l2d_gh_attn.get((i, pass_idx)),
+        for kp in range(pf_passes):
+            is_last_kp = kp == (pf_passes - 1)
+            eff_visits = visits if is_last_kp else [v for v in visits if v[0] < core.stop]
+            stack[0].copy_(inputs_embeds)
+            num_blocks = 0
+            inputs = pass_msgs = prelude_blocks = prelude_partial = core_end_partial = None
+            aux_hidden_states = []
+
+            for visit, (i, pass_idx) in enumerate(eff_visits):
+                looped = pass_idx > 0
+                if i == core.start and not looped:
+                    prelude_blocks = num_blocks
+                    prelude_partial = stack[num_blocks].clone() if (num_passes > 1 or is_multi_token) else stack[num_blocks]
+                elif i == core.start:
+                    assert prelude_blocks is not None and prelude_partial is not None
+                    bank = stack[prelude_blocks + 1 : num_blocks + 1].clone()
+                    pass_msgs = attn_res_2d_min(bank[:1], bank[1], None, self._l2d_all_msg_q, None, 0.0, True)
+                    num_blocks = prelude_blocks
+                    stack[num_blocks].copy_(prelude_partial)
+                    inputs = attn_res_2d_min(
+                        stack[:num_blocks], prelude_partial, None, self.attn_res.attn_queries[i - 1],
+                        None, 0.0, True, h_carry=h_carry, gamma_h=self._l2d_gh_attn.get((i, pass_idx)),
+                    )
+
+                if is_last_kp and visit in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(stack[num_blocks].clone())
+
+                if visit + 1 == len(eff_visits):
+                    next_query = self.attn_res.output_query
+                    next_norm = self.norm if is_last_kp else None
+                    next_gh = None
+                else:
+                    next_i, next_pass = eff_visits[visit + 1]
+                    next_query = self.attn_res.attn_queries[next_i - 1]
+                    next_norm = None if next_pass > 0 else self.layers[next_i].attn_norm
+                    next_gh = self._l2d_gh_attn.get((next_i, next_pass))
+
+                layer = self.layers[i]
+                partial = stack[num_blocks]
+                owner = layer.conv_states[pass_idx]
+                loc_idx = i - core.start
+                messages = None
+                attn_inputs: Sequence[torch.Tensor]
+                if looped and pass_msgs is not None:
+                    messages = pass_msgs[4 * loc_idx : 4 * (loc_idx + 1)]
+                    dests, nw = inputs, layer.attn_norm.weight
+                    if layer.is_local:
+                        dests, nw = dests.expand(3, -1, -1), nw.expand(3, -1)
+                    attn_inputs = layer.blend(slice(0, 3), dests, messages[:3], nw, layer.attn_norm.eps)
+                elif inputs is None:
+                    attn_inputs = [layer.attn_norm(partial, j) for j in range(layer.num_attn_inputs)]
+                else:
+                    attn_inputs = inputs
+
+                attn_reduced = tensor_model_parallel_all_reduce(layer.attention(positions, attn_inputs, tau, pass_idx=pass_idx))
+                first = i % self.block_size == 0
+                attn_out = torch.empty_like(partial)
+                layer.attn_sconv(attn_reduced, positions, out=attn_out, owner=owner)
+
+                mlp_norm = None if messages is not None else layer.mlp_norm
+                mlp_in = attn_res_2d_min(
+                    stack[: num_blocks + first], attn_out if first else partial, None if first else attn_out,
+                    self.attn_res.mlp_queries[i], None if mlp_norm is None else mlp_norm.weight,
+                    0.0 if mlp_norm is None else mlp_norm.eps, self.normalize_values,
+                    h_carry=h_carry, gamma_h=self._l2d_gh_mlp.get((i, pass_idx)),
                 )
+                if messages is not None:
+                    mlp_in = layer.blend(slice(3, 4), mlp_in, messages[3:], layer.mlp_norm.weight, layer.mlp_norm.eps)
 
-            if visit in self.aux_hidden_state_layers:
-                aux_hidden_states.append(stack[num_blocks].clone())
+                residual = None if first else partial
+                if residual is None:
+                    num_blocks += 1
+                layer.mlp_sconv(layer.mlp(mlp_in[0], pass_idx=pass_idx), positions, addend=attn_out, residual=residual, out=stack[num_blocks], owner=owner)
+                inputs = attn_res_2d_min(
+                    stack[:num_blocks], stack[num_blocks], None, next_query,
+                    None if next_norm is None else next_norm.weight, 0.0 if next_norm is None else next_norm.eps,
+                    self.normalize_values, h_carry=h_carry, gamma_h=next_gh,
+                )
+                if i == core.stop - 1 and pass_idx == num_passes - 1:
+                    core_end_partial = stack[num_blocks].clone() if is_multi_token else stack[num_blocks]
 
-            if visit + 1 == len(visits):
-                next_query, next_norm, next_gh = self.attn_res.output_query, self.norm, None
-            else:
-                next_i, next_pass = visits[visit + 1]
-                next_query = self.attn_res.attn_queries[next_i - 1]
-                next_norm = None if next_pass > 0 else self.layers[next_i].attn_norm
-                next_gh = self._l2d_gh_attn.get((next_i, next_pass))
+            assert inputs is not None and core_end_partial is not None and prelude_partial is not None
+            if is_multi_token and num_tokens > 0:
+                assert md0 is not None
+                qsl = md0.query_start_loc
+                eps = self.config.rms_norm_eps
+                wsig = core_end_partial.float() - prelude_partial.float()
+                u_hat = (wsig * torch.rsqrt(wsig.square().mean(dim=-1, keepdim=True) + eps)).contiguous()
+                h_out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=wsig.device)
+                ba = triton.next_power_of_2(hidden + 1) // 2
+                bb = max(triton.next_power_of_2(hidden - ba), 16)
+                _scan_prefill_1vec_kernel[(max(1, int(qsl.shape[0]) - 1),)](
+                    h_init, u_hat, self._l2d_lam, h_out, qsl, positions, num_tokens, eps,
+                    D=hidden, BLOCK_A=ba, BLOCK_B=bb, num_warps=8,
+                )
+                if not is_last_kp and same_req_prev is not None and idx_prev is not None:
+                    h_carry = torch.where(same_req_prev.unsqueeze(-1), h_out[idx_prev], h_init) if num_tokens > 1 else h_init
+            if is_last_kp:
+                out = inputs[0]
 
-            layer = self.layers[i]
-            partial = stack[num_blocks]
-            owner = layer.conv_states[pass_idx]
-            loc_idx = i - core.start
-            messages = None
-            attn_inputs: Sequence[torch.Tensor]
-            if looped and pass_msgs is not None:
-                messages = pass_msgs[4 * loc_idx : 4 * (loc_idx + 1)]
-                dests, nw = inputs, layer.attn_norm.weight
-                if layer.is_local:
-                    dests, nw = dests.expand(3, -1, -1), nw.expand(3, -1)
-                attn_inputs = layer.blend(slice(0, 3), dests, messages[:3], nw, layer.attn_norm.eps)
-            elif inputs is None:
-                attn_inputs = [layer.attn_norm(partial, j) for j in range(layer.num_attn_inputs)]
-            else:
-                attn_inputs = inputs
-
-            attn_reduced = tensor_model_parallel_all_reduce(layer.attention(positions, attn_inputs, tau, pass_idx=pass_idx))
-            first = i % self.block_size == 0
-            attn_out = torch.empty_like(partial)
-            layer.attn_sconv(attn_reduced, positions, out=attn_out, owner=owner)
-
-            mlp_norm = None if messages is not None else layer.mlp_norm
-            mlp_in = attn_res_2d_min(
-                stack[: num_blocks + first], attn_out if first else partial, None if first else attn_out,
-                self.attn_res.mlp_queries[i], None if mlp_norm is None else mlp_norm.weight,
-                0.0 if mlp_norm is None else mlp_norm.eps, self.normalize_values,
-                h_carry=h_carry, gamma_h=self._l2d_gh_mlp.get((i, pass_idx)),
-            )
-            if messages is not None:
-                mlp_in = layer.blend(slice(3, 4), mlp_in, messages[3:], layer.mlp_norm.weight, layer.mlp_norm.eps)
-
-            residual = None if first else partial
-            if residual is None:
-                num_blocks += 1
-            layer.mlp_sconv(layer.mlp(mlp_in[0], pass_idx=pass_idx), positions, addend=attn_out, residual=residual, out=stack[num_blocks], owner=owner)
-            inputs = attn_res_2d_min(
-                stack[:num_blocks], stack[num_blocks], None, next_query,
-                None if next_norm is None else next_norm.weight, 0.0 if next_norm is None else next_norm.eps,
-                self.normalize_values, h_carry=h_carry, gamma_h=next_gh,
-            )
-            if i == core.stop - 1 and pass_idx == num_passes - 1:
-                core_end_partial = stack[num_blocks].clone() if is_multi_token else stack[num_blocks]
-
-        assert inputs is not None and core_end_partial is not None and prelude_partial is not None
-        out = inputs[0]
-
+        assert out is not None and core_end_partial is not None and prelude_partial is not None
         if not is_multi_token:
             if num_tokens > 0:
                 _update_write_decode_1vec_kernel[(num_tokens,)](
@@ -482,19 +517,7 @@ def register_vllm_plugin() -> bool:
                     BLOCK_HALF=blk_h, HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
                     num_warps=8, enable_fp_fusion=False, launch_pdl=True,
                 )
-        elif num_tokens > 0:
-            assert md0 is not None
-            qsl = md0.query_start_loc
-            eps = self.config.rms_norm_eps
-            wsig = core_end_partial.float() - prelude_partial.float()
-            u_hat = (wsig * torch.rsqrt(wsig.square().mean(dim=-1, keepdim=True) + eps)).contiguous()
-            h_out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=wsig.device)
-            ba = triton.next_power_of_2(hidden + 1) // 2
-            bb = max(triton.next_power_of_2(hidden - ba), 16)
-            _scan_prefill_1vec_kernel[(max(1, int(qsl.shape[0]) - 1),)](
-                h_carry, u_hat, self._l2d_lam, h_out, qsl, positions, num_tokens, eps,
-                D=hidden, BLOCK_A=ba, BLOCK_B=bb, num_warps=8,
-            )
+        elif num_tokens > 0 and h_out is not None:
             _write_1vec_kernel[(num_tokens, 2)](
                 h_out, c0, c1, m0.slot_mapping, m0.slot_mapping, h_out.stride(0),
                 c0.stride(0), c0.stride(1), c0.stride(2), c0.shape[2],

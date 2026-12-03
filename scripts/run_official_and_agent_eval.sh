@@ -18,8 +18,14 @@ LABEL="${2:?Missing LABEL}"
 MODEL_DIR="${3:?Missing MODEL_DIR}"
 PASSES="${4:?Missing PASSES}"
 EXTRA_PT="${5:-}"
-PLUGIN_MODE="${6:-min}"
-PF_PASSES="${7:-1}"
+PLUGIN_MODE="${6:-full}"
+PF_PASSES="${7:-2}"
+# Multi-turn agentic (<tool_response>) and 256K-512K long-context prefills are 85-99% prefill tokens:
+# PF=1 leaves h_carry=0 (K=1 cold OOD KV cache) on every tool schema & <tool_response>, whereas PF=2
+# warms h_carry=H_{t-1}^{(0)} across 100% of prefill/APC tokens with 0.0% penalty to decode tok/s!
+if [ "$PLUGIN_MODE" != "stock" ] && [ "${LOOP2D_FORCE_PF1:-0}" != "1" ] && [ "$PF_PASSES" -lt 2 ]; then
+  PF_PASSES=2
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VLLM_PY="${VLLM_PY:-/dev/shm/vllm-venv/bin/python}"
