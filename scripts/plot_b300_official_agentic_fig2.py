@@ -171,7 +171,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
     )
     fig.text(
         0.5, 0.928,
-        "Jacobi Prefill Warmup (PF = 2, 0% Decode Overhead) + Zero Extra KV Cache (+0 B) + Multi-Group APC Carry vs. Stock TML-d24-varloop (P = 1..4)",
+        "Jacobi Prefill Warmup (PF = 2–4, 0% Decode Overhead) + Zero Extra KV Cache (+0 B) + Multi-Group APC Carry vs. Stock TML-d24-varloop (P = 1..4)",
         ha="center", va="center", fontsize=10.1, color=C_MUTED,
     )
 
@@ -191,6 +191,11 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st] + [
             ((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _, _, _ in ours_pts
         ]
+        ours_sorted = sorted(ours_pts, key=lambda t: t[0])
+        segs_norm: list[tuple[float, float, float, float]] = []
+        for curve in ([(x, y) for x, y, _ in st], [(x, y) for x, y, _, _, _ in ours_sorted]):
+            for (x1, y1), (x2, y2) in zip(curve, curve[1:]):
+                segs_norm.append(((x1 - xlo) / xspan, (y1 - ylo) / yspan, (x2 - xlo) / xspan, (y2 - ylo) / yspan))
 
         def _pick_box(xn: float, yn: float, bw: float, bh: float, cands: list[tuple[float, float]]) -> tuple[float, float]:
             best_xy = (xn, yn)
@@ -210,6 +215,13 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
                 for px, py in all_pts_norm:
                     if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
                         pen += 6000.0
+                # Strongly penalize crossing any curve segment
+                for sx1, sy1, sx2, sy2 in segs_norm:
+                    for t_s in (0.15, 0.30, 0.45, 0.60, 0.75, 0.85):
+                        qx = sx1 + t_s * (sx2 - sx1)
+                        qy = sy1 + t_s * (sy2 - sy1)
+                        if (b0 - 0.012) <= qx <= (b2 + 0.012) and (b1 - 0.018) <= qy <= (b3 + 0.018):
+                            pen += 1200.0
                 # Mild preference for staying close to target offset
                 pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 20.0
                 if pen < best_pen:
@@ -227,7 +239,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         )
         stock_cands = {
             4: [(0.02, -0.13), (0.02, 0.12), (0.10, -0.12)],
-            3: [(0.00, -0.13), (-0.08, 0.13), (0.08, -0.13)],
+            3: [(0.00, -0.13), (0.10, 0.11), (-0.08, 0.13), (0.08, -0.13)],
             2: [(-0.07, -0.13), (0.06, 0.13), (-0.12, 0.12)],
             1: [(0.115, 0.04), (0.105, 0.12), (-0.11, 0.02)],
         }
