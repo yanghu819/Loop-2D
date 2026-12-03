@@ -132,12 +132,12 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
 def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
     auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
 
-    # Strictly post-fix authoritative evaluation tags only (never include pre-2e557ed scrambled-slot tags)!
+    # Strictly post-fix authoritative evaluation tags only; newer SOTA / Global-Attn-fixed tags overlay per suite!
     arm_groups = [
-        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2"),             "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
-        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_cascade_p3_to_p2"), "Loop-2D P=2 Grid", TPS_OURS[2], C_OURS, "*"),
+        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2", "b300_max_p3_grid_kl_gfix", "b300_p3_mrcr_math_sota"), "Loop-2D P=3 Grid", TPS_OURS[3], C_OURS, "*"),
+        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_max_p2_grid_kl_gfix", "b300_p2_mrcr_math_sota"), "Loop-2D P=2 Grid", TPS_OURS[2], C_OURS, "*"),
         (("b300_cart_p2_96b_v2",),                                      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        (("b300_true_p1_2d_pf2",),                                      "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
+        (("b300_true_p1_2d_pf2", "b300_p1_frontier_s3"),                "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
     for tags, lbl, tps, col, mk in arm_groups:

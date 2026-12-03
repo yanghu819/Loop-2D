@@ -221,13 +221,17 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
                 )
 
     # 2. Sealed B300 Loop-2D Pareto Frontier & Cartridges (exact same AIME 24/25/26 Mean % metric!)
-    # Prefer post-fix (_v2 / cascade) directories automatically; exclude stale pre-fix PF=1 cartridges.
-    p3_dir = "eval_b300_max_p3_grid_kl_comp_v2" if (runs_dir and (runs_dir / "eval_b300_max_p3_grid_kl_comp_v2" / "summary.json").is_file()) else "eval_b300_max_p3_grid_kl_comp"
-    p2_dir = (
-        "eval_b300_cascade_p3_to_p2_comp" if (runs_dir and (runs_dir / "eval_b300_cascade_p3_to_p2_comp" / "summary.json").is_file())
-        else ("eval_b300_max_p2_grid_kl_comp_v2" if (runs_dir and (runs_dir / "eval_b300_max_p2_grid_kl_comp_v2" / "summary.json").is_file()) else "eval_b300_max_p2_grid_kl_comp")
-    )
-    p1_dir = "eval_b300_true_p1_2d_comp_v2" if (runs_dir and (runs_dir / "eval_b300_true_p1_2d_comp_v2" / "summary.json").is_file()) else "eval_b300_true_p1_2d_comp"
+    # Prefer Wave-3 R1-free + Global-Attn-frozen SOTA runs when available, falling back to post-2e557ed v2 runs.
+    def _pick_dir(cands: list[str]) -> str:
+        if runs_dir is not None:
+            for c in cands:
+                if (runs_dir / c / "summary.json").is_file():
+                    return c
+        return cands[-1]
+
+    p3_dir = _pick_dir(["eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2", "eval_b300_max_p3_grid_kl_comp"])
+    p2_dir = _pick_dir(["eval_b300_p2_mrcr_math_sota_comp", "eval_b300_cascade_p3_to_p2_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2", "eval_b300_max_p2_grid_kl_comp"])
+    p1_dir = _pick_dir(["eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2", "eval_b300_true_p1_2d_comp"])
     flagship_candidates = [
         (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
         (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (313.0, 90.9), C_GREEN, "*"),
