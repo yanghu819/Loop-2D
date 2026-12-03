@@ -33,7 +33,10 @@ except ImportError:
     mv_parse = None  # type: ignore
     mv_verify = None  # type: ignore
 
-import pyarrow.parquet as pq
+try:
+    import pyarrow.parquet as pq
+except ImportError:
+    pq = None  # type: ignore
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
