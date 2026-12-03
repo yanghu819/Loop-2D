@@ -132,12 +132,15 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
 def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
     auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
 
+    # Strictly post-fix (commit 42c50eb + e5c41b1 PF=2) authoritative evaluation tags only!
+    # Legacy pre-fix tags (b300_cart_p2_96b_apcfix / b300_cart_p2_96b_exact from <16:00) had zeroed
+    # _l2d_all_msg_queries and cold PF=1 <tool_response> KV caches and are intentionally excluded.
     arms = [
         ("b300_max_p3_grid_kl",          "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
+        ("b300_cascade_p3_to_p2",        "Loop-2D P=2 (2D)",    TPS_OURS[2], C_OURS, "*"),
         ("b300_max_p2_grid_kl_pf2",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
         ("b300_agent_p2_grid_28kb",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
-        ("b300_cart_p2_96b_apcfix",      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        ("b300_cart_p2_96b_exact",       "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
+        ("b300_cart_p2_96b_pf2",         "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
         ("b300_true_p1_2d",              "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
