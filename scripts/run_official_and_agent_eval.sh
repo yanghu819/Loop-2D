@@ -163,25 +163,27 @@ case "$SUITE" in
 
   swebench)
     clean_ports "0 1 2 3 4 5 6 7"
-    start_loop2d_replicas "0 1 2 3 4 5 6 7" 196608 0.90 1
+    start_loop2d_replicas "0 1 2 3 4 5 6 7" 262144 0.92 1
     "$VLLM_PY" -u -m inkling.eval_swebench_verified \
       --urls $URLS_8 --model "$MODEL_DIR" \
       --output "$OUT_ROOT/swebench/$LABEL" \
       --reasoning-effort high --max-steps 200 \
-      --max-tokens-per-step 8192 --max-context-tokens 196608 \
+      --max-tokens-per-step 16384 --max-context-tokens 245760 \
       --n-samples 1 --concurrency 24 --limit 155 \
       --temperature 1.0 --top-p 1.0 --seed 42
     clean_ports "0 1 2 3 4 5 6 7"
     ;;
 
   browsecomp)
-    clean_ports "0 1 2 3 4 5 6"
-    start_loop2d_replicas "0 1 2 3 4 5 6" 196608 0.90 1
+    clean_ports "0 1 2 3 4 5 6 7"
+    start_loop2d_replicas "0 1 2 3 4 5 6 7" 262144 0.92 1
     "$INKLING_ROOT/bc_venv/bin/python" -u -m inkling.eval_browsecomp_plus \
-      --urls $URLS_7 --model "$MODEL_DIR" \
+      --bc-root "$INKLING_ROOT/browsecomp_plus" \
+      --urls $URLS_8 --model "$MODEL_DIR" \
       --output "$OUT_ROOT/browsecomp/$LABEL" \
-      --limit 830 --concurrency 28 --seed 42
-    clean_ports "0 1 2 3 4 5 6"
+      --reasoning-effort high --max-steps 100 --max-tokens-per-step 16384 --max-context-tokens 245760 \
+      --temperature 1.0 --top-p 1.0 --seed 42 --concurrency 32 --limit 830
+    clean_ports "0 1 2 3 4 5 6 7"
     ;;
 
   *)
