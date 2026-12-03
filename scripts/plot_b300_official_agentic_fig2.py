@@ -174,6 +174,43 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         ax.set_axisbelow(True)
         yspan = yhi - ylo
 
+        st = sorted(STOCK_BASELINES[key], key=lambda t: t[0])
+        ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
+
+        # Deterministic non-overlapping label placement in normalized panel coordinates
+        xlo, xhi = 178.0, 405.0
+        xspan = xhi - xlo
+        placed_boxes: list[tuple[float, float, float, float]] = []
+        all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st] + [
+            ((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _, _, _ in ours_pts
+        ]
+
+        def _pick_box(xn: float, yn: float, bw: float, bh: float, cands: list[tuple[float, float]]) -> tuple[float, float]:
+            best_xy = (xn, yn)
+            best_pen = 1e18
+            for dxn, dyn in cands:
+                cx = min(max(xn + dxn, bw * 0.54), 1.0 - bw * 0.54)
+                cy = min(max(yn + dyn, bh * 0.58), 1.0 - bh * 0.58)
+                b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
+                pen = 0.0
+                # Penalize overlap with already placed label boxes
+                for p0, p1, p2, p3 in placed_boxes:
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.025)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.025)
+                    if ox > 0 and oy > 0:
+                        pen += 5000.0 * ox * oy
+                # Penalize covering any plotted marker
+                for px, py in all_pts_norm:
+                    if (b0 - 0.025) <= px <= (b2 + 0.025) and (b1 - 0.03) <= py <= (b3 + 0.03):
+                        pen += 400.0
+                # Mild preference for staying close to target offset
+                pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 20.0
+                if pen < best_pen:
+                    best_pen = pen
+                    best_xy = (cx, cy)
+            placed_boxes.append((best_xy[0] - bw / 2, best_xy[1] - bh / 2, best_xy[0] + bw / 2, best_xy[1] + bh / 2))
+            return xlo + best_xy[0] * xspan, ylo + best_xy[1] * yspan
+
         # 1. Official Stock curve (P = 1..4)
         st = sorted(STOCK_BASELINES[key], key=lambda t: t[0])
         ax.plot(
@@ -181,12 +218,18 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             linestyle="--", marker="o", color=C_STOCK, lw=2.2, ms=7.6,
             markerfacecolor="#FFFFFF", markeredgewidth=1.9, zorder=4,
         )
+        stock_cands = {
+            4: [(0.02, -0.13), (0.02, 0.12), (0.10, -0.12)],
+            3: [(0.00, -0.13), (-0.08, 0.13), (0.08, -0.13)],
+            2: [(-0.07, -0.13), (0.06, 0.13), (-0.12, 0.12)],
+            1: [(0.115, 0.04), (0.105, 0.12), (-0.11, 0.02)],
+        }
         for x_v, y_v, p_i in st:
-            dx = -16.0 if p_i == 2 else (14.0 if p_i == 1 else 0.0)
-            dy = -0.095 * yspan if p_i in (2, 3) else (0.075 * yspan if p_i == 4 else -0.085 * yspan)
+            xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
+            tx, ty = _pick_box(xn, yn, bw=0.135, bh=0.11, cands=stock_cands[p_i])
             ax.annotate(
                 f"P={p_i}\n{y_v:.1f}%",
-                xy=(x_v, y_v), xytext=(x_v + dx, y_v + dy),
+                xy=(x_v, y_v), xytext=(tx, ty),
                 ha="center", va="center", fontsize=7.8, fontweight="bold", color=C_STOCK,
                 arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=0.9, shrinkA=1, shrinkB=3),
                 zorder=5,
@@ -195,19 +238,23 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         # 2. Loop-2D (Ours) live points
         ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
         if ours_pts:
-            ours_pts.sort(key=lambda t: t[0])
+            ours_pts.sort(key=lambda t: (t[0], -t[1]))
             kl_only = [t for t in ours_pts if t[4] == "*"]
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
-            for k_i, (x_v, y_v, lbl, col, mk) in enumerate(ours_pts):
+            ours_cands = [
+                (-0.18, 0.15), (-0.22, -0.15), (0.16, 0.15), (0.16, -0.15),
+                (-0.25, 0.02), (-0.14, 0.24), (-0.16, -0.24), (0.00, 0.18),
+            ]
+            for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68
                 ax.scatter([x_v], [y_v], marker=mk, s=sz, color=col, edgecolor="#FFFFFF", lw=1.0, zorder=8)
-                tx = x_v - 34.0 if x_v > 310 else x_v + 34.0
-                ty = min(yhi - 0.07 * yspan, y_v + (0.11 + 0.09 * (k_i % 2)) * yspan)
+                xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
+                tx, ty = _pick_box(xn, yn, bw=0.27, bh=0.135, cands=ours_cands)
                 ax.annotate(
                     f"{lbl}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),
-                    ha="center", va="center", fontsize=8.0, fontweight="bold",
+                    ha="center", va="center", fontsize=7.9, fontweight="bold",
                     color=C_OURS_DARK if col == C_OURS else "#1E40AF",
                     bbox=dict(boxstyle="round,pad=0.20", fc="#ECFDF5" if col == C_OURS else "#EFF6FF", ec=col, lw=0.95),
                     arrowprops=dict(arrowstyle="->", color=col, lw=1.1, shrinkA=2, shrinkB=4),
@@ -218,7 +265,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         if idx // 3 == 1:
             ax.set_xlabel("Single-B300 Day-0 vLLM Decode Throughput (tok/s, Faster →)")
         ax.set_ylabel("Score / Accuracy (%)")
-        ax.set_xlim(178.0, 396.0)
+        ax.set_xlim(xlo, xhi)
         ax.set_ylim(ylo, yhi)
 
     legend_handles = [
