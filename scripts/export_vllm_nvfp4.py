@@ -119,6 +119,10 @@ def convert_hf_dir_to_nvfp4(
                 t = merged
             else:
                 raise AssertionError(f"Shape mismatch {off_k}: {t.shape} vs {dst_t.shape}")
+        if dst_t.dtype == torch.float32 and t.dtype == torch.bfloat16 and torch.equal(t.cpu(), dst_t.to(torch.bfloat16)):
+            if hf_k:
+                mapped_hf.add(hf_k)
+            return
         tensors[off_k] = t.to(dtype=dst_t.dtype).cpu().contiguous()
         updated += 1
         if hf_k:
