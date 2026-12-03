@@ -49,6 +49,7 @@ class AttnRes2DDense(nn.Module):
         "std",
         "orig_tr",
         "attnres_2d",
+        "attnres_2d_minimal",
         "attnres_2d_simple_read",
         "attnres_2d_horiz_only",
         "attnres_2d_vert_only",
@@ -74,9 +75,11 @@ class AttnRes2DDense(nn.Module):
         self.dim = int(self.config.hidden_size)
         self.eps = float(self.config.rms_norm_eps)
         self.is_orig_tr = (mode == "orig_tr")
+        self.is_minimal = (mode == "attnres_2d_minimal")
         self.is_attnres = mode not in ("std", "orig_tr")
         self.use_v_blocks = mode in (
             "attnres_2d",
+            "attnres_2d_minimal",
             "attnres_2d_simple_read",
             "attnres_2d_vert_only",
             "attnres_2d_no_wwrite",
@@ -84,6 +87,7 @@ class AttnRes2DDense(nn.Module):
         self.has_carry = mode in (
             "orig_tr",
             "attnres_2d",
+            "attnres_2d_minimal",
             "attnres_2d_simple_read",
             "attnres_2d_horiz_only",
             "attnres_2d_no_wwrite",
@@ -106,12 +110,16 @@ class AttnRes2DDense(nn.Module):
             self.l_out = raw_l_out
         else:
             self.l_out = 0
+        self.l_in = min(self.n_layers // 4, max(0, self.l_out - 1)) if self.is_minimal else 0
+        self.core_sub_start = 2 * self.l_in
+        self.core_sub_end = 2 * self.l_out
 
         if self.is_orig_tr:
             self.n_sub = 2 * self.n_layers
             self.n_write_blocks = 0
             for pname in ("q_2d", "g_read", "g_v", "g_h", "w_write", "theta_lambda"):
                 self.register_parameter(pname, None)
+            self.register_buffer("fixed_theta_lambda", None, persistent=False)
             self.r_a = nn.Parameter(torch.ones(self.n_sub, dtype=torch.float32))
             self.r_b = nn.Parameter(torch.zeros(self.n_sub, dtype=torch.float32))
             self.s_b = nn.Parameter(torch.ones(2 * self.l_out, dtype=torch.float32))
@@ -122,8 +130,8 @@ class AttnRes2DDense(nn.Module):
         elif self.is_attnres:
             for pname in ("r_a", "r_b", "s_b", "phi_gain"):
                 self.register_parameter(pname, None)
-            # 2L sublayers (Attn + MLP) + 1 final 2D-AttnRes readout before lm_head
-            self.n_sub = 2 * self.n_layers + 1
+            # 2L sublayers (Attn + MLP) + 1 final 2D-AttnRes readout (or Core-Only [L/4, 3L/4) for minimal)
+            self.n_sub = (self.core_sub_end - self.core_sub_start) if self.is_minimal else (2 * self.n_layers + 1)
             self.n_write_blocks = ((self.l_out - 1) // self.block_size + 1) if self.use_wwrite else 0
 
             self.q_2d = nn.Parameter(torch.zeros(self.n_sub, self.dim, dtype=torch.float32))
@@ -136,7 +144,8 @@ class AttnRes2DDense(nn.Module):
             else:
                 self.register_parameter("g_read", None)
                 if self.use_v_blocks:
-                    self.g_v = nn.Parameter(torch.zeros(self.n_sub, self.max_v_blocks, dtype=torch.float32))
+                    n_vb = (1 + max(0, self.l_out - 1) // self.block_size) if self.is_minimal else self.max_v_blocks
+                    self.g_v = nn.Parameter(torch.zeros(self.n_sub, n_vb, dtype=torch.float32))
                 else:
                     self.register_parameter("g_v", None)
                 if self.has_carry:
@@ -149,15 +158,23 @@ class AttnRes2DDense(nn.Module):
             else:
                 self.register_parameter("w_write", None)
 
-            if self.has_carry:
+            if self.has_carry and not self.is_minimal:
                 self.theta_lambda = nn.Parameter(init_multiscale_lambda_logits(self.dim, 0.25, 0.95))
+                self.register_buffer("fixed_theta_lambda", None, persistent=False)
+            elif self.is_minimal:
+                self.register_parameter("theta_lambda", None)
+                self.register_buffer(
+                    "fixed_theta_lambda", init_multiscale_lambda_logits(self.dim, 0.25, 0.95), persistent=False
+                )
             else:
                 self.register_parameter("theta_lambda", None)
+                self.register_buffer("fixed_theta_lambda", None, persistent=False)
         else:
             self.n_sub = 0
             self.n_write_blocks = 0
             for pname in ("q_2d", "g_read", "g_v", "g_h", "w_write", "theta_lambda", "r_a", "r_b", "s_b", "phi_gain"):
                 self.register_parameter(pname, None)
+            self.register_buffer("fixed_theta_lambda", None, persistent=False)
 
     def count_added_params(self) -> int:
         if self.mode == "std":
@@ -224,6 +241,10 @@ class AttnRes2DDense(nn.Module):
         v_prenormed: bool = True,
     ) -> torch.Tensor:
         """Read from the unified 2D-AttnRes pool for sublayer `sub_idx`."""
+        if self.is_minimal:
+            if not (self.core_sub_start <= sub_idx < self.core_sub_end):
+                return anchor
+            sub_idx = sub_idx - self.core_sub_start
         hc = h_carry if self.has_carry else None
         vb = v_blocks if self.use_v_blocks else anchor.new_empty(*anchor.shape[:-1], 0, anchor.shape[-1])
         if self.use_simple_read:
@@ -272,8 +293,9 @@ class AttnRes2DDense(nn.Module):
         else:
             write_signal = h_lout.float() - h_emb.float()
 
-        assert self.theta_lambda is not None
-        return update_contractive_carry(h_prev, write_signal, self.theta_lambda, eps=self.eps)
+        tlam = self.fixed_theta_lambda if self.is_minimal else self.theta_lambda
+        assert tlam is not None
+        return update_contractive_carry(h_prev, write_signal, tlam, eps=self.eps)
 
     def _run_layer(
         self,
@@ -422,15 +444,25 @@ class AttnRes2DDense(nn.Module):
 
         if self.has_carry:
             assert h_carry is not None
-        if self.use_v_blocks:
-            v_hat_blocks = rmsnorm_unweighted(h_emb, self.eps).unsqueeze(-2)
+        start_l = int(attn_kwargs.pop("_start_layer", 0))
+        a_init = attn_kwargs.pop("_a_init", None)
+        vb_init = attn_kwargs.pop("_vb_init", None)
+        bs_init = attn_kwargs.pop("_bs_init", None)
+
+        if a_init is not None:
+            a = a_init
+            v_hat_blocks = vb_init
+            block_start = bs_init
         else:
-            v_hat_blocks = h_emb.new_empty(*h_emb.shape[:-1], 0, h_emb.shape[-1])
-        block_start = h_emb
+            if self.use_v_blocks:
+                v_hat_blocks = rmsnorm_unweighted(h_emb, self.eps).unsqueeze(-2)
+            else:
+                v_hat_blocks = h_emb.new_empty(*h_emb.shape[:-1], 0, h_emb.shape[-1])
+            block_start = h_emb
         write_slices: list[torch.Tensor] = []
         h_next: torch.Tensor | None = None
 
-        for l_idx in range(stop_layer):
+        for l_idx in range(start_l, stop_layer):
             if use_ckpt and torch.is_grad_enabled():
                 if h_carry is not None:
                     a = checkpoint(
@@ -468,6 +500,8 @@ class AttnRes2DDense(nn.Module):
                     )
                 block_start = a
 
+        if attn_kwargs.get("_return_prelude_state", False):
+            return a, (v_hat_blocks, block_start)  # type: ignore[return-value]
         if stop_layer == self.n_layers:
             a = self.read_pool(2 * self.n_layers, a, v_hat_blocks, h_carry, v_prenormed=True)
         return a, h_next
@@ -547,23 +581,62 @@ class AttnRes2DDense(nn.Module):
         a_final = h_emb
         h_out_last = h_carry
 
+        a_pre: torch.Tensor | None = None
+        vb_pre: torch.Tensor | None = None
+        bs_pre: torch.Tensor | None = None
+        if self.is_minimal and self.l_in > 0:
+            vb0 = rmsnorm_unweighted(h_emb, self.eps).unsqueeze(-2)
+            bs0 = h_emb
+            ap = h_emb
+            for l_idx in range(self.l_in):
+                if self.grad_checkpoint and torch.is_grad_enabled():
+                    ap = checkpoint(
+                        lambda _a, _vb, _li=l_idx: self._run_layer(
+                            _li, _a, _vb, None, pos_emb, attention_mask, position_ids, **attn_kwargs
+                        ),
+                        ap, vb0,
+                        use_reentrant=False,
+                    )
+                else:
+                    ap = self._run_layer(
+                        l_idx, ap, vb0, None, pos_emb, attention_mask, position_ids, **attn_kwargs
+                    )
+                if ((l_idx + 1) % self.block_size == 0) and ((l_idx + 1) < self.n_layers):
+                    delta_b = ap - bs0
+                    vb0 = torch.cat([vb0, rmsnorm_unweighted(delta_b, self.eps).unsqueeze(-2)], dim=-2)
+                    bs0 = ap
+            a_pre, vb_pre, bs_pre = ap, vb0, bs0
+
         for p_idx in range(k_total):
             is_last = (p_idx == k_total - 1)
             need_grad = (p_idx >= grad_start) and torch.is_grad_enabled()
             stop_layer = self.n_layers if is_last else self.l_out
 
             if need_grad:
+                extra_kw = (
+                    dict(_start_layer=self.l_in, _a_init=a_pre, _vb_init=vb_pre, _bs_init=bs_pre)
+                    if a_pre is not None else {}
+                )
                 a_p, h_out = self._run_pass(
                     h_emb, h_carry, pos_emb, position_ids, attention_mask,
                     stop_layer=stop_layer, use_ckpt=self.grad_checkpoint,
-                    doc_start_mask=doc_start_mask, **attn_kwargs,
+                    doc_start_mask=doc_start_mask, **extra_kw, **attn_kwargs,
                 )
             else:
                 with torch.no_grad():
+                    extra_kw = (
+                        dict(
+                            _start_layer=self.l_in,
+                            _a_init=a_pre.detach(),
+                            _vb_init=vb_pre.detach() if vb_pre is not None else None,
+                            _bs_init=bs_pre.detach() if bs_pre is not None else None,
+                        )
+                        if a_pre is not None else {}
+                    )
                     a_p, h_out = self._run_pass(
                         h_emb.detach(), h_carry.detach(), pos_emb, position_ids, attention_mask,
                         stop_layer=stop_layer, use_ckpt=False,
-                        doc_start_mask=doc_start_mask, **attn_kwargs,
+                        doc_start_mask=doc_start_mask, **extra_kw, **attn_kwargs,
                     )
             assert h_out is not None
             h_out_last = h_out
@@ -700,8 +773,12 @@ class AttnRes2DDense(nn.Module):
             tel["g_read_final"] = round(float(gr[-1].item()), 4)
         if self.w_write is not None:
             tel["w_write"] = [round(float(x), 4) for x in self.w_write.detach().float().cpu().tolist()]
-        if self.theta_lambda is not None:
-            lam = torch.sigmoid(self.theta_lambda.detach().float().cpu())
+        tlam_src = self.fixed_theta_lambda if self.is_minimal else self.theta_lambda
+        if self.is_minimal:
+            tel["l_in"] = self.l_in
+            tel["fixed_lambda"] = True
+        if tlam_src is not None:
+            lam = torch.sigmoid(tlam_src.detach().float().cpu())
             tel["lambda_mean"] = round(float(lam.mean().item()), 4)
             tel["lambda_p10_p90"] = [round(float(lam.quantile(0.1).item()), 4), round(float(lam.quantile(0.9).item()), 4)]
         return tel
