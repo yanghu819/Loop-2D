@@ -444,6 +444,7 @@ def main() -> None:
     p.add_argument("--const-lambda", type=float, default=None, help="Optional constant forgetting rate lambda (e.g. 0.60)")
     p.add_argument("--core-att-only", action="store_true", help="Keep ONLY g_h_core_att in attnres_2d_minimal (12 scalars at P=1, 24 at P=2, 36 at P=3)")
     p.add_argument("--keep-ws", action="store_true", help="Keep Pass-0 g_h_msg0 (48 scalars) in attnres_2d_minimal at P=1 to wake dormant Core MessageGates")
+    p.add_argument("--freeze-moe-experts", action="store_true", help="Freeze sparse MoE expert matrices while training all exact-BF16 Attention/Router/MessageGate/Norm/Query/2D-AttnRes weights")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -664,6 +665,10 @@ def main() -> None:
     if args.freeze_backbone:
         for raw_name, param in wrap.named_parameters():
             if not wrapped_to_clean_key(raw_name).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
+                param.requires_grad_(False)
+    elif args.freeze_moe_experts:
+        for raw_name, param in wrap.named_parameters():
+            if ".mlp.experts." in wrapped_to_clean_key(raw_name):
                 param.requires_grad_(False)
 
     replicated_params: list[nn.Parameter] = []

@@ -82,14 +82,16 @@ def main() -> None:
         env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(parts))
 
     vllm_bin = str(Path(sys.executable).parent / "vllm")
-    overrides = json.dumps(
-        {
-            "text_config": {
-                "loop_num_passes": int(args.loop_passes),
-                "loop_share_cache": False,
-            }
-        }
-    )
+    is_varloop = True
+    cfg_path = Path(args.model) / "config.json"
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text())
+            tcfg = raw_cfg.get("text_config", raw_cfg)
+            is_varloop = bool(tcfg.get("loop_config", {}).get("is_varloop", True))
+        except Exception:
+            is_varloop = True
+
     cmd = [
         vllm_bin,
         "serve",
@@ -104,10 +106,18 @@ def main() -> None:
         str(args.gpu_memory_utilization),
         "--max-num-batched-tokens",
         str(args.max_num_batched_tokens),
-        "--hf-overrides",
-        overrides,
-        "--enable-prefix-caching" if args.enable_prefix_caching else "--no-enable-prefix-caching",
     ]
+    if is_varloop and int(args.loop_passes) > 0:
+        overrides = json.dumps(
+            {
+                "text_config": {
+                    "loop_num_passes": int(args.loop_passes),
+                    "loop_share_cache": False,
+                }
+            }
+        )
+        cmd.extend(["--hf-overrides", overrides])
+    cmd.append("--enable-prefix-caching" if args.enable_prefix_caching else "--no-enable-prefix-caching")
     if args.extra_args:
         extra_clean = [a for a in args.extra_args if a != "--"]
         cmd.extend(extra_clean)

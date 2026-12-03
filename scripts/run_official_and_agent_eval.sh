@@ -140,7 +140,7 @@ case "$SUITE" in
     if ! curl -sf "http://127.0.0.1:8007/health" >/dev/null 2>&1; then
       clean_ports "7"
       CUDA_VISIBLE_DEVICES=7 "$VLLM_PY" -m loop2d.vllm_serve \
-        --model "$INKLING_ROOT/model" --stock --loop-passes 3 --enable-prefix-caching \
+        --model "$INKLING_ROOT/model" --stock --loop-passes 0 --enable-prefix-caching \
         --port 8007 --max-model-len 131072 --gpu-memory-utilization 0.92 \
         > "$OUT_ROOT/vllm_logs/tau2_fixed_user_sim_gpu7.log" 2>&1 &
       for _ in $(seq 1 240); do

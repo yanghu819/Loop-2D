@@ -495,14 +495,10 @@ def register_vllm_plugin() -> bool:
                 h_carry, u_hat, self._l2d_lam, h_out, qsl, positions, num_tokens, eps,
                 D=hidden, BLOCK_A=ba, BLOCK_B=bb, num_warps=8,
             )
-            n_blk = int(c0.shape[2])
-            toff = torch.arange(num_tokens, device=positions.device)
-            req_ends = qsl[m0.seq_idx.to(torch.int64).clamp(0, max(1, int(qsl.shape[0]) - 1) - 1) + 1].to(torch.int64)
-            wmask = ((m0.slot_mapping >= 0) & (toff >= (req_ends - n_blk))).to(torch.int32)
             _write_1vec_kernel[(num_tokens, 2)](
-                h_out, c0, c1, m0.slot_mapping, wmask, h_out.stride(0),
+                h_out, c0, c1, m0.slot_mapping, m0.slot_mapping, h_out.stride(0),
                 c0.stride(0), c0.stride(1), c0.stride(2), c0.shape[2],
-                HAS_WMASK=True, USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,
+                HAS_WMASK=False, USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,
                 HALF_D=half_d, BLOCK=blk_h, HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
                 num_warps=4, launch_pdl=True,
             )

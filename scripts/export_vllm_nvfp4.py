@@ -83,7 +83,9 @@ def load_hf_state_dict(hf_dir: Path) -> dict[str, torch.Tensor]:
     return out
 
 
-def convert_hf_dir_to_nvfp4(base_nvfp4: Path, hf_dir: Path, out_dir: Path, device: torch.device) -> None:
+def convert_hf_dir_to_nvfp4(
+    base_nvfp4: Path, hf_dir: Path, out_dir: Path, device: torch.device, keep_base_experts: bool = False
+) -> None:
     t0 = time.time()
     base_sf = base_nvfp4 / "model-00001-of-00001.safetensors"
     if not base_sf.is_file():
@@ -200,6 +202,9 @@ def convert_hf_dir_to_nvfp4(base_nvfp4: Path, hf_dir: Path, out_dir: Path, devic
             (f"{hp}.mlp.experts.down_proj", f"{op}.mlp.experts.w2_weight", False),
         ]:
             if hk in hf:
+                if keep_base_experts:
+                    mapped_hf.add(hk)
+                    continue
                 w_src = hf[hk]
                 if is_w13:
                     e_cnt, m_dim, k_dim = w_src.shape
@@ -267,9 +272,10 @@ def main() -> None:
     ap.add_argument("--base-nvfp4", type=Path, required=True, help="Official 19 GB NVFP4 TML-d24-varloop-research dir")
     ap.add_argument("--hf-dir", type=Path, required=True, help="Trained HF BF16 checkpoint directory")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output NVFP4 directory for vLLM")
+    ap.add_argument("--keep-base-experts", action="store_true", help="Keep exact calibrated base NVFP4/MXFP8 expert weights while exporting all BF16/FP32 layers & queries")
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    convert_hf_dir_to_nvfp4(args.base_nvfp4, args.hf_dir, args.out_dir, dev)
+    convert_hf_dir_to_nvfp4(args.base_nvfp4, args.hf_dir, args.out_dir, dev, keep_base_experts=args.keep_base_experts)
 
 
 if __name__ == "__main__":

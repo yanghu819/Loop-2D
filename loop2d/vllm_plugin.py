@@ -1860,12 +1860,8 @@ def register_vllm_plugin() -> bool:
                     ws_bank = None
 
         assert out_final is not None and h_out_final is not None
-        # Only write trailing N tokens per request so sliding-window conv blocks never collide intra-prefill
-        n_blk = int(self.layers[0].conv_state.kv_cache.shape[2])
-        num_q_reqs = max(1, int(qsl_gpu.shape[0]) - 1)
-        safe_req = m0.seq_idx.to(torch.int64).clamp(0, num_q_reqs - 1)
-        req_ends = qsl_gpu[safe_req + 1].to(torch.int64)
-        wmask_gpu = (valid_tok & (toff >= (req_ends - n_blk))).to(torch.int32)
+        # Match vllm.models.inkling2.nvidia.ops.sconv._conv: write every valid slot (slot_mapping >= 0)
+        # so Automatic Prefix Caching (APC) blocks retain exact H_t while SlidingWindowManager skips slot < 0.
         next_state = (
             h_out_final
             if is_grid
@@ -1875,7 +1871,7 @@ def register_vllm_plugin() -> bool:
                 else h_out_final.unsqueeze(0)
             )
         )
-        _write_state_to_conv_padding(self, next_state, num_tokens, write_mask=wmask_gpu)
+        _write_state_to_conv_padding(self, next_state, num_tokens, write_mask=None)
         if self.aux_hidden_state_layers:
             return out_final, [*aux_final, out_final]
         return out_final
