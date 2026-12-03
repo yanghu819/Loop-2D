@@ -308,11 +308,11 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     ax2.text(
         182.0, 41.6,
-        "B300 Diagnostic Summary:\n"
-        "• Untouched Stock P=1/2/3 = 74.71% / 88.08% / 90.10%.\n"
-        "• Wave-1 OpenR1 SFT (lr=3e−6) overwrote RL to 60–71%,\n"
-        "  but proved −14.52% wire-cut & 144 B > 28 KB (+1.44%).\n"
-        "• Wave-2 uses 9-Pillar 16K on-policy + Stock P=4 KL.",
+        "B300 Live Summary (1,040 rollouts/pt):\n"
+        "• Stock P=1/2/3/4 = 74.71 / 88.08 / 90.10 / 90.96%.\n"
+        "• Wave-2 KL P=2 (96 B) = 88.85% > Stock P=2 (+0.77%,\n"
+        "  AIME25 82.92%, AIME26 82.08%, AMC23 99.69%).\n"
+        "• Wire-cut H_t ← 0 drops −14.52% (60.00 → 45.48%).",
         ha="left", va="bottom", fontsize=8.0, color=C_TEXT,
         bbox=dict(boxstyle="round,pad=0.36", fc="#FFFBEB", ec="#F59E0B", lw=1.0), zorder=7,
     )
