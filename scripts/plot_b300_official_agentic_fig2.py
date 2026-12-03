@@ -43,7 +43,6 @@ plt.rcParams.update({
 })
 
 C_STOCK = "#475569"
-C_LB = "#D97706"
 C_OURS = "#059669"
 C_OURS_DARK = "#065F46"
 C_CART = "#2563EB"
@@ -63,16 +62,6 @@ STOCK_BASELINES = {
     "bfcl":       [(199.72, 44.12, 4), (256.37, 45.62, 3), (346.11, 46.25, 2), (358.45, 35.75, 1)],
     "tau2":       [(199.72, 86.33, 4), (256.37, 84.53, 3), (346.11, 80.22, 2), (358.45, 53.60, 1)],
     "swebench":   [(199.72, 74.19, 4), (256.37, 76.13, 3), (346.11, 74.84, 2), (358.45, 51.61, 1)],
-}
-
-# Prior LoopBridge Reference (m/n: requires 3-4 prefill passes + +33%..+100% KV cache)
-LB_REF = {
-    "gpqa":       [(256.37, 82.80, "LB 4/3"), (346.11, 79.80, "LB 4/2"), (358.45, 73.10, "LB 3/1")],
-    "graphwalks": [(256.37, 62.44, "LB 4/3"), (346.11, 60.69, "LB 4/2"), (358.45, 42.84, "LB 3/1")],
-    "mrcr":       [(256.37, 84.56, "LB 4/3"), (346.11, 76.94, "LB 4/2"), (358.45, 33.40, "LB 3/1")],
-    "bfcl":       [(256.37, 45.38, "LB 4/3"), (346.11, 48.00, "LB 4/2"), (358.45, 41.62, "LB 3/1")],
-    "tau2":       [(256.37, 84.53, "LB 4/3"), (346.11, 84.53, "LB 4/2"), (358.45, 67.63, "LB 3/1")],
-    "swebench":   [(256.37, 75.48, "LB 4/3"), (346.11, 69.68, "LB 4/2"), (358.45, 59.35, "LB 3/1")],
 }
 
 
@@ -175,7 +164,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
     )
     fig.text(
         0.5, 0.928,
-        "Single-Pass Prefill (PF = 1) + Zero Extra KV Cache (+0 B) + Exact APC Carry Persistence vs. Stock VarLoop & LoopBridge",
+        "Single-Pass Prefill (PF = 1) + Zero Extra KV Cache (+0 B) + Exact APC Carry Persistence vs. Official Stock TML-d24-varloop (P = 1..4)",
         ha="center", va="center", fontsize=10.2, color=C_MUTED,
     )
 
@@ -185,7 +174,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         ax.set_axisbelow(True)
         yspan = yhi - ylo
 
-        # 1. Stock curve
+        # 1. Official Stock curve (P = 1..4)
         st = sorted(STOCK_BASELINES[key], key=lambda t: t[0])
         ax.plot(
             [t[0] for t in st], [t[1] for t in st],
@@ -203,14 +192,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
                 zorder=5,
             )
 
-        # 2. LoopBridge reference markers
-        lb = LB_REF[key]
-        ax.scatter(
-            [t[0] for t in lb], [t[1] for t in lb],
-            marker="^", s=54, color=C_LB, edgecolor="#FFFFFF", lw=0.9, alpha=0.88, zorder=5,
-        )
-
-        # 3. Loop-2D (Ours) live points
+        # 2. Loop-2D (Ours) live points
         ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
         if ours_pts:
             ours_pts.sort(key=lambda t: t[0])
@@ -242,8 +224,6 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
     legend_handles = [
         Line2D([0], [0], color=C_STOCK, lw=2.2, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=1.9, ms=7.8,
                label="Official Untouched Stock TML-d24-varloop (P = 1, 2, 3, 4 on B300)"),
-        Line2D([0], [0], color="none", marker="^", markerfacecolor=C_LB, markeredgecolor="#FFFFFF", ms=8.5,
-               label="Prior LoopBridge Reference (3–4 Prefill Passes, +33%..+100% Extra KV Cache)"),
         Line2D([0], [0], color="none", marker="D", markerfacecolor=C_CART, markeredgecolor="#FFFFFF", ms=7.8,
                label="Loop-2D Zero-Drift Cartridge (96 B Scalars, PF = 1, +0 B Extra KV Cache)"),
         Line2D([0], [0], color=C_OURS, lw=2.5, marker="*", ms=11.0,
@@ -251,9 +231,9 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
     ]
     fig.legend(
         handles=legend_handles,
-        loc="upper center", bbox_to_anchor=(0.518, 0.895), ncol=2,
+        loc="upper center", bbox_to_anchor=(0.518, 0.892), ncol=3,
         frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1",
-        fontsize=9.3, columnspacing=1.8, handletextpad=0.6, borderpad=0.6,
+        fontsize=9.1, columnspacing=1.5, handletextpad=0.6, borderpad=0.6,
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
