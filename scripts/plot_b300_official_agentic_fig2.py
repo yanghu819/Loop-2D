@@ -183,7 +183,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
 
         # Deterministic non-overlapping label placement in normalized panel coordinates
-        xlo, xhi = 178.0, 426.0
+        xlo, xhi = 178.0, 434.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
         all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st] + [
@@ -247,20 +247,15 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             kl_only = [t for t in ours_pts if t[4] == "*"]
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
-            ours_cands_high = [
-                (0.02, 0.14), (0.14, 0.13), (-0.15, 0.14), (0.16, 0.04),
-                (-0.18, -0.16), (0.14, -0.16), (-0.16, -0.22),
-            ]
-            ours_cands_low = [
-                (0.14, -0.16), (-0.16, -0.16), (0.04, 0.15), (0.14, 0.13),
-                (-0.16, 0.14), (-0.22, 0.02), (-0.16, -0.24),
+            ours_cands = [
+                (0.02, 0.15), (-0.11, 0.14), (0.12, 0.14), (0.04, -0.17),
+                (0.13, -0.16), (-0.15, -0.16), (-0.15, -0.23),
             ]
             for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68
                 ax.scatter([x_v], [y_v], marker=mk, s=sz, color=col, edgecolor="#FFFFFF", lw=1.0, zorder=8)
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                cands_use = ours_cands_high if yn >= 0.62 else ours_cands_low
-                tx, ty = _pick_box(xn, yn, bw=0.27, bh=0.13, cands=cands_use)
+                tx, ty = _pick_box(xn, yn, bw=0.24, bh=0.13, cands=ours_cands)
                 ax.annotate(
                     f"{lbl}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),
