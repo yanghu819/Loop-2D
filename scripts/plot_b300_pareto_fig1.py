@@ -194,9 +194,9 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     # Draw vertical dotted speed guides ONLY for Stock passes still being evaluated on a2
     pending_lbl_pos = {
-        4: (206.0, 95.8),
-        2: (338.0, 95.8),
-        1: (412.0, 95.8),
+        4: (204.0, 95.8),
+        2: (340.0, 95.8),
+        1: (424.0, 95.8),
     }
     for p_idx, tps in pending_stock_tps:
         ax2.axvline(tps, ymin=0.0, ymax=0.91, color="#CBD5E1", linestyle=":", lw=1.35, zorder=1)
@@ -221,9 +221,9 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         )
         stock_ann_offsets = {
             4: (-2.0, 94.8),
-            3: (270.0, 95.6),
-            2: (335.0, 93.8),
-            1: (408.0, 79.0),
+            3: (262.0, 95.8),
+            2: (342.0, 95.8),
+            1: (422.0, 79.0),
         }
         for tps, acc_v, p_idx in live_stock_pts:
             lx, ly = stock_ann_offsets.get(p_idx, (tps, acc_v + 4.0))

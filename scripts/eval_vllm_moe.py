@@ -267,28 +267,43 @@ def main() -> None:
         args.rank = 0
         run_worker(args)
     else:
-        procs: list[tuple[int, subprocess.Popen, object]] = []
         base_cmd = [sys.executable, str(Path(__file__).resolve())]
         raw_argv = sys.argv[1:]
-        for r in range(args.world):
-            env = os.environ.copy()
-            env["CUDA_VISIBLE_DEVICES"] = gpu_ids[r]
-            log_f = (args.out_dir / f"rank{r}.log").open("a")
-            p = subprocess.Popen(
-                [*base_cmd, *raw_argv, "--rank", str(r)],
-                env=env,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-            )
-            procs.append((r, p, log_f))
-        failed = []
-        for r, p, log_f in procs:
-            rc = p.wait()
-            log_f.close()
-            if rc != 0:
-                failed.append((r, rc))
+        failed: list[tuple[int, int]] = []
+        for attempt in range(1, 4):
+            pending_ranks = [
+                r for r in range(args.world)
+                if not ((args.out_dir / f"rank{r}.json").is_file() and (args.out_dir / f"rank{r}.json").stat().st_size > 128)
+            ]
+            if not pending_ranks:
+                failed = []
+                break
+            if attempt > 1:
+                print(f"[eval_vllm_moe] Retry attempt {attempt}/3 for incomplete ranks: {pending_ranks}", flush=True)
+                time.sleep(4.0)
+            procs: list[tuple[int, subprocess.Popen, object]] = []
+            for r in pending_ranks:
+                env = os.environ.copy()
+                env["CUDA_VISIBLE_DEVICES"] = gpu_ids[r]
+                log_f = (args.out_dir / f"rank{r}.log").open("a")
+                p = subprocess.Popen(
+                    [*base_cmd, *raw_argv, "--rank", str(r)],
+                    env=env,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                )
+                procs.append((r, p, log_f))
+                time.sleep(0.8)
+            failed = []
+            for r, p, log_f in procs:
+                rc = p.wait()
+                log_f.close()
+                if rc != 0:
+                    failed.append((r, rc))
+            if not failed:
+                break
         if failed:
-            raise RuntimeError(f"[eval_vllm_moe] Worker ranks failed: {failed} (check {args.out_dir}/rank*.log)")
+            raise RuntimeError(f"[eval_vllm_moe] Worker ranks failed after 3 attempts: {failed} (check {args.out_dir}/rank*.log)")
 
     subprocess.run(
         [

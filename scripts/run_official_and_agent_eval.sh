@@ -75,17 +75,33 @@ start_loop2d_replicas() {
       --port "$port" --max-model-len "$max_len" --gpu-memory-utilization "$gpu_util" \
       "${plug_flags[@]}" > "$OUT_ROOT/vllm_logs/${SUITE}_${LABEL}_gpu${g}.log" 2>&1 &
     SRV_PIDS+=($!)
+    sleep 1.2
   done
 
   for g in $g_list; do
     local port=$((8000 + g))
-    for _ in $(seq 1 240); do
+    local ok=0
+    for _ in $(seq 1 180); do
       if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
         echo "[$(date +%H:%M:%S)] ${SUITE}/${LABEL} GPU ${g} (port ${port}) READY"
+        ok=1
         break
       fi
       sleep 2
     done
+    if [ "$ok" = "0" ]; then
+      echo "[$(date +%H:%M:%S)] Retrying vLLM startup on GPU ${g} (port ${port})..."
+      clean_ports "$g"
+      CUDA_VISIBLE_DEVICES="$g" "$VLLM_PY" -m loop2d.vllm_serve \
+        --model "$MODEL_DIR" --loop-passes "$PASSES" --prefill-passes "$PF_PASSES" \
+        --port "$port" --max-model-len "$max_len" --gpu-memory-utilization "$gpu_util" \
+        "${plug_flags[@]}" >> "$OUT_ROOT/vllm_logs/${SUITE}_${LABEL}_gpu${g}.log" 2>&1 &
+      SRV_PIDS+=($!)
+      for _ in $(seq 1 180); do
+        curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1 && break
+        sleep 2
+      done
+    fi
     curl -sf "http://127.0.0.1:${port}/health" >/dev/null
   done
 }
