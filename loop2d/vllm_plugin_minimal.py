@@ -182,15 +182,20 @@ def register_vllm_plugin() -> bool:
 
     @triton.jit
     def _read_1vec_kernel(
-        Cache0, Cache1, BTPtr, SlotPtr, PosPtr, SeqIdxPtr, QStartPtr, OutPtr,
-        stride_c_blk, stride_c_h, stride_c_n, stride_bt, max_blocks, N, stride_out_t,
+        Cache0, Cache1, BT0, BT1, Slot0, Slot1, PosPtr, SeqIdxPtr, QStartPtr, OutPtr,
+        stride_c_blk, stride_c_h, stride_c_n, stride_bt0, stride_bt1, max_blk0, max_blk1, N, stride_out_t,
         USED_END: tl.constexpr, CHUNK_PER_HEAD: tl.constexpr, HALF_D: tl.constexpr,
         BLOCK: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         k = tl.program_id(1).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
+        c_ptr = Cache1 if k == 1 else Cache0
+        bt_ptr = BT1 if k == 1 else BT0
+        slot_ptr = Slot1 if k == 1 else Slot0
+        stride_bt = stride_bt1 if k == 1 else stride_bt0
+        max_blocks = max_blk1 if k == 1 else max_blk0
+        slot = tl.load(slot_ptr + t)
         pos = tl.load(PosPtr + t)
         req = tl.load(SeqIdxPtr + t)
         qstart = tl.load(QStartPtr + t)
@@ -198,11 +203,10 @@ def register_vllm_plugin() -> bool:
         cached = (slot >= 0) & (src >= 0) & (t - 1 < qstart)
         safe_src = tl.maximum(src, 0)
         lblk = tl.minimum(safe_src // N, max_blocks - 1)
-        blk = tl.load(BTPtr + req * stride_bt + lblk, mask=cached, other=0).to(tl.int64)
+        blk = tl.load(bt_ptr + req * stride_bt + lblk, mask=cached, other=0).to(tl.int64)
         c = tl.arange(0, BLOCK)
         mask = c < HALF_D
         col_off = blk * stride_c_blk + (safe_src % N) * stride_c_n + (c // CHUNK_PER_HEAD) * stride_c_h + USED_END + (c % CHUNK_PER_HEAD)
-        c_ptr = Cache1 if k == 1 else Cache0
         val = tl.load(c_ptr + col_off, mask=mask & cached, other=0.0)
         tl.store(OutPtr + t * stride_out_t + k * HALF_D + c, val, mask=mask)
         if HAS_GDC_LAUNCH:
@@ -210,7 +214,7 @@ def register_vllm_plugin() -> bool:
 
     @triton.jit
     def _write_1vec_kernel(
-        InPtr, Cache0, Cache1, SlotPtr, WriteMaskPtr,
+        InPtr, Cache0, Cache1, Slot0, Slot1, WriteMaskPtr,
         stride_in_t, stride_c_blk, stride_c_h, stride_c_n, N,
         HAS_WMASK: tl.constexpr, USED_END: tl.constexpr, CHUNK_PER_HEAD: tl.constexpr,
         HALF_D: tl.constexpr, BLOCK: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
@@ -218,7 +222,9 @@ def register_vllm_plugin() -> bool:
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         k = tl.program_id(1).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
+        c_ptr = Cache1 if k == 1 else Cache0
+        slot_ptr = Slot1 if k == 1 else Slot0
+        slot = tl.load(slot_ptr + t)
         valid = slot >= 0
         if HAS_WMASK:
             valid = valid & (tl.load(WriteMaskPtr + t) != 0)
@@ -227,23 +233,23 @@ def register_vllm_plugin() -> bool:
         mask = c < HALF_D
         val = tl.load(InPtr + t * stride_in_t + k * HALF_D + c, mask=mask, other=0.0)
         col_off = (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + (c // CHUNK_PER_HEAD) * stride_c_h + USED_END + (c % CHUNK_PER_HEAD)
-        c_ptr = Cache1 if k == 1 else Cache0
         tl.store(c_ptr + col_off, val.to(Cache0.dtype.element_ty), mask=mask & valid)
         if HAS_GDC_LAUNCH:
             tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit
     def _update_write_decode_1vec_kernel(
-        CurPtr, PrePtr, HPrevPtr, LamPtr, Cache0, Cache1, SlotPtr,
+        CurPtr, PrePtr, HPrevPtr, LamPtr, Cache0, Cache1, Slot0, Slot1,
         stride_c_blk, stride_c_h, stride_c_n, N, eps,
         D: tl.constexpr, HALF_D: tl.constexpr, USED_END: tl.constexpr,
         CHUNK_PER_HEAD: tl.constexpr, BLOCK_HALF: tl.constexpr, HAS_GDC_LAUNCH: tl.constexpr,
     ):
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
-        valid = slot >= 0
-        safe_slot = tl.maximum(slot, 0)
+        s0 = tl.load(Slot0 + t)
+        s1 = tl.load(Slot1 + t)
+        v0, v1 = s0 >= 0, s1 >= 0
+        ss0, ss1 = tl.maximum(s0, 0), tl.maximum(s1, 0)
         c = tl.arange(0, BLOCK_HALF)
         mask = c < HALF_D
         da, db = c, HALF_D + c
@@ -255,10 +261,11 @@ def register_vllm_plugin() -> bool:
         zb = tl.load(LamPtr + db, mask, other=0.0).to(tl.float32) * tl.load(HPrevPtr + t * D + db, mask, other=0.0).to(tl.float32) + ub * u_rstd
         z_rstd = rsqrt(tl.fma(tl.sum(za * za) + tl.sum(zb * zb), 1.0 / D, eps))
 
-        col_off = (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + (c // CHUNK_PER_HEAD) * stride_c_h + USED_END + (c % CHUNK_PER_HEAD)
-        wmask = mask & valid
-        tl.store(Cache0 + col_off, (za * z_rstd).to(Cache0.dtype.element_ty), mask=wmask)
-        tl.store(Cache1 + col_off, (zb * z_rstd).to(Cache1.dtype.element_ty), mask=wmask)
+        head_off = (c // CHUNK_PER_HEAD) * stride_c_h + USED_END + (c % CHUNK_PER_HEAD)
+        col0 = (ss0 // N) * stride_c_blk + (ss0 % N) * stride_c_n + head_off
+        col1 = (ss1 // N) * stride_c_blk + (ss1 % N) * stride_c_n + head_off
+        tl.store(Cache0 + col0, (za * z_rstd).to(Cache0.dtype.element_ty), mask=mask & v0)
+        tl.store(Cache1 + col1, (zb * z_rstd).to(Cache1.dtype.element_ty), mask=mask & v1)
         if HAS_GDC_LAUNCH:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -370,7 +377,8 @@ def register_vllm_plugin() -> bool:
                 self._l2d_all_msg_q.copy_(torch.cat([q.detach() for q in self.message_queries], dim=0))
             self._l2d_msgq_synced = True
         m0 = conv_metadata(self.layers[0].conv_state)
-        if m0 is None:
+        m1 = conv_metadata(self.layers[1].conv_state)
+        if m0 is None or m1 is None:
             return orig_forward(self, positions, inputs_embeds)
 
         num_tokens, hidden = inputs_embeds.shape
@@ -390,8 +398,11 @@ def register_vllm_plugin() -> bool:
         h_carry = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device=positions.device)
         if num_tokens > 0:
             _read_1vec_kernel[(num_tokens, 2)](
-                c0, c1, m0.block_table, m0.slot_mapping, positions, m0.seq_idx, m0.query_start, h_carry,
-                c0.stride(0), c0.stride(1), c0.stride(2), m0.block_table.stride(0), m0.block_table.shape[1],
+                c0, c1, m0.block_table, m1.block_table, m0.slot_mapping, m1.slot_mapping,
+                positions, m0.seq_idx, m0.query_start, h_carry,
+                c0.stride(0), c0.stride(1), c0.stride(2),
+                m0.block_table.stride(0), m1.block_table.stride(0),
+                m0.block_table.shape[1], m1.block_table.shape[1],
                 c0.shape[2], h_carry.stride(0),
                 USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,
                 HALF_D=half_d, BLOCK=blk_h, HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
@@ -515,7 +526,7 @@ def register_vllm_plugin() -> bool:
         if not is_multi_token:
             if num_tokens > 0:
                 _update_write_decode_1vec_kernel[(num_tokens,)](
-                    core_end_partial, prelude_partial, h_carry, self._l2d_lam, c0, c1, m0.slot_mapping,
+                    core_end_partial, prelude_partial, h_carry, self._l2d_lam, c0, c1, m0.slot_mapping, m1.slot_mapping,
                     c0.stride(0), c0.stride(1), c0.stride(2), c0.shape[2], self.config.rms_norm_eps,
                     D=hidden, HALF_D=half_d, USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,
                     BLOCK_HALF=blk_h, HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
@@ -523,7 +534,7 @@ def register_vllm_plugin() -> bool:
                 )
         elif num_tokens > 0 and h_out is not None:
             _write_1vec_kernel[(num_tokens, 2)](
-                h_out, c0, c1, m0.slot_mapping, m0.slot_mapping, h_out.stride(0),
+                h_out, c0, c1, m0.slot_mapping, m1.slot_mapping, m0.slot_mapping, h_out.stride(0),
                 c0.stride(0), c0.stride(1), c0.stride(2), c0.shape[2],
                 HAS_WMASK=False, USED_END=self._l2d_used_end, CHUNK_PER_HEAD=self._l2d_chunk_per_head,
                 HALF_D=half_d, BLOCK=blk_h, HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,

@@ -48,8 +48,17 @@ def _run_one(model_dir: str, extra_pt: str, loop_passes: int, minimal: bool, apc
     turn2_prompt = shared_prefix + "User Turn 2: Now add 109 to that result and divide by 25. Give the exact integer.\nAssistant Turn 2:"
 
     if apc:
-        # Warm APC cache with Turn 1 + dummy suffix so intermediate blocks [0 .. S] are cached in paged conv_state
-        _ = llm.generate([shared_prefix + "User Turn 2: Say ready.\nAssistant Turn 2:"], sp1)
+        # Warm APC cache AND diversify per-group InklingConvState block allocations across 6 KV groups!
+        filler_prompts = [
+            "Filler sequence " + ("alpha beta gamma " * (15 + 11 * j)) + " Compute 2+2."
+            for j in range(6)
+        ]
+        _ = llm.generate(
+            filler_prompts + [shared_prefix + "User Turn 2: Say ready.\nAssistant Turn 2:"],
+            sp1,
+        )
+        out_batched = llm.generate(filler_prompts[:3] + [turn2_prompt], sp2)
+        return list(out_batched[-1].outputs[0].token_ids)
     out = llm.generate([turn2_prompt], sp2)
     return list(out[0].outputs[0].token_ids)
 

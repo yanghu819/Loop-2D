@@ -796,8 +796,18 @@ def register_vllm_plugin() -> bool:
         Cache3,
         Cache4,
         Cache5,
-        BTPtr,
-        SlotPtr,
+        BT0,
+        BT1,
+        BT2,
+        BT3,
+        BT4,
+        BT5,
+        Slot0,
+        Slot1,
+        Slot2,
+        Slot3,
+        Slot4,
+        Slot5,
         PosPtr,
         SeqIdxPtr,
         QStartPtr,
@@ -805,8 +815,18 @@ def register_vllm_plugin() -> bool:
         stride_c_blk,
         stride_c_h,
         stride_c_n,
-        stride_bt,
-        max_blocks,
+        stride_bt0,
+        stride_bt1,
+        stride_bt2,
+        stride_bt3,
+        stride_bt4,
+        stride_bt5,
+        max_blk0,
+        max_blk1,
+        max_blk2,
+        max_blk3,
+        max_blk4,
+        max_blk5,
         N,
         stride_out_v,
         stride_out_t,
@@ -819,7 +839,22 @@ def register_vllm_plugin() -> bool:
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         k = tl.program_id(1).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
+        c_ptr = Cache0
+        bt_ptr = BT0
+        slot_ptr = Slot0
+        stride_bt = stride_bt0
+        max_blocks = max_blk0
+        if k == 1:
+            c_ptr, bt_ptr, slot_ptr, stride_bt, max_blocks = Cache1, BT1, Slot1, stride_bt1, max_blk1
+        elif k == 2:
+            c_ptr, bt_ptr, slot_ptr, stride_bt, max_blocks = Cache2, BT2, Slot2, stride_bt2, max_blk2
+        elif k == 3:
+            c_ptr, bt_ptr, slot_ptr, stride_bt, max_blocks = Cache3, BT3, Slot3, stride_bt3, max_blk3
+        elif k == 4:
+            c_ptr, bt_ptr, slot_ptr, stride_bt, max_blocks = Cache4, BT4, Slot4, stride_bt4, max_blk4
+        elif k == 5:
+            c_ptr, bt_ptr, slot_ptr, stride_bt, max_blocks = Cache5, BT5, Slot5, stride_bt5, max_blk5
+        slot = tl.load(slot_ptr + t)
         pos = tl.load(PosPtr + t)
         req = tl.load(SeqIdxPtr + t)
         qstart = tl.load(QStartPtr + t)
@@ -827,23 +862,12 @@ def register_vllm_plugin() -> bool:
         cached = (slot >= 0) & (src >= 0) & (t - 1 < qstart)
         safe_src = tl.maximum(src, 0)
         lblk = tl.minimum(safe_src // N, max_blocks - 1)
-        blk = tl.load(BTPtr + req * stride_bt + lblk, mask=cached, other=0).to(tl.int64)
+        blk = tl.load(bt_ptr + req * stride_bt + lblk, mask=cached, other=0).to(tl.int64)
         c = tl.arange(0, BLOCK)
         mask = c < HALF_D
         head = c // CHUNK_PER_HEAD
         rem = c % CHUNK_PER_HEAD
         col_off = blk * stride_c_blk + (safe_src % N) * stride_c_n + head * stride_c_h + USED_END + rem
-        c_ptr = Cache0
-        if k == 1:
-            c_ptr = Cache1
-        elif k == 2:
-            c_ptr = Cache2
-        elif k == 3:
-            c_ptr = Cache3
-        elif k == 4:
-            c_ptr = Cache4
-        elif k == 5:
-            c_ptr = Cache5
         val = tl.load(c_ptr + col_off, mask=mask & cached, other=0.0)
         vec_idx = k // 2
         col_out_base = (k % 2) * HALF_D
@@ -860,7 +884,12 @@ def register_vllm_plugin() -> bool:
         Cache3,
         Cache4,
         Cache5,
-        SlotPtr,
+        Slot0,
+        Slot1,
+        Slot2,
+        Slot3,
+        Slot4,
+        Slot5,
         WriteMaskPtr,
         stride_in_v,
         stride_in_t,
@@ -878,7 +907,19 @@ def register_vllm_plugin() -> bool:
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         k = tl.program_id(1).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
+        c_ptr = Cache0
+        slot_ptr = Slot0
+        if k == 1:
+            c_ptr, slot_ptr = Cache1, Slot1
+        elif k == 2:
+            c_ptr, slot_ptr = Cache2, Slot2
+        elif k == 3:
+            c_ptr, slot_ptr = Cache3, Slot3
+        elif k == 4:
+            c_ptr, slot_ptr = Cache4, Slot4
+        elif k == 5:
+            c_ptr, slot_ptr = Cache5, Slot5
+        slot = tl.load(slot_ptr + t)
         valid = slot >= 0
         if HAS_WMASK:
             valid = valid & (tl.load(WriteMaskPtr + t) != 0)
@@ -891,20 +932,30 @@ def register_vllm_plugin() -> bool:
         head = c // CHUNK_PER_HEAD
         rem = c % CHUNK_PER_HEAD
         col_off = (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + head * stride_c_h + USED_END + rem
-        c_ptr = Cache0
-        if k == 1:
-            c_ptr = Cache1
-        elif k == 2:
-            c_ptr = Cache2
-        elif k == 3:
-            c_ptr = Cache3
-        elif k == 4:
-            c_ptr = Cache4
-        elif k == 5:
-            c_ptr = Cache5
         tl.store(c_ptr + col_off, val.to(Cache0.dtype.element_ty), mask=mask & valid)
         if HAS_GDC_LAUNCH:
             tl.extra.cuda.gdc_launch_dependents()
+
+    @triton.jit
+    def _store_half_decode(
+        CachePtr,
+        SlotPtr,
+        t,
+        val,
+        mask,
+        head,
+        rem,
+        stride_c_blk,
+        stride_c_h,
+        stride_c_n,
+        N,
+        USED_END: tl.constexpr,
+    ):
+        slot = tl.load(SlotPtr + t)
+        valid = slot >= 0
+        safe_slot = tl.maximum(slot, 0)
+        col_off = (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + head * stride_c_h + USED_END + rem
+        tl.store(CachePtr + col_off, val, mask=mask & valid)
 
     @triton.jit
     def _update_and_write_decode_static_kernel(
@@ -920,7 +971,12 @@ def register_vllm_plugin() -> bool:
         Cache3,
         Cache4,
         Cache5,
-        SlotPtr,
+        Slot0,
+        Slot1,
+        Slot2,
+        Slot3,
+        Slot4,
+        Slot5,
         stride_cur_v,
         stride_h_v,
         stride_c_blk,
@@ -939,9 +995,6 @@ def register_vllm_plugin() -> bool:
         tl.extra.cuda.gdc_wait()
         t = tl.program_id(0).to(tl.int64)
         p_i = tl.program_id(1).to(tl.int64)
-        slot = tl.load(SlotPtr + t)
-        valid = slot >= 0
-        safe_slot = tl.maximum(slot, 0)
         c = tl.arange(0, BLOCK_HALF)
         mask = c < HALF_D
         da = c
@@ -972,27 +1025,22 @@ def register_vllm_plugin() -> bool:
 
         head = c // CHUNK_PER_HEAD
         rem = c % CHUNK_PER_HEAD
-        col_off = (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + head * stride_c_h + USED_END + rem
-        wmask = mask & valid
-        c_lo = Cache0
-        c_hi = Cache1
+        c_lo, s_lo, c_hi, s_hi = Cache0, Slot0, Cache1, Slot1
         if p_i == 1:
-            c_lo = Cache2
-            c_hi = Cache3
+            c_lo, s_lo, c_hi, s_hi = Cache2, Slot2, Cache3, Slot3
         elif p_i == 2:
-            c_lo = Cache4
-            c_hi = Cache5
-        tl.store(c_lo + col_off, ha_out, mask=wmask)
-        tl.store(c_hi + col_off, hb_out, mask=wmask)
+            c_lo, s_lo, c_hi, s_hi = Cache4, Slot4, Cache5, Slot5
+        _store_half_decode(c_lo, s_lo, t, ha_out, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
+        _store_half_decode(c_hi, s_hi, t, hb_out, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
         if HAS_WS:
             w0a = tl.load(Ws0Ptr + t * D + da, mask, other=0.0).to(Cache0.dtype.element_ty)
             w0b = tl.load(Ws0Ptr + t * D + db, mask, other=0.0).to(Cache0.dtype.element_ty)
             w1a = tl.load(Ws1Ptr + t * D + da, mask, other=0.0).to(Cache0.dtype.element_ty)
             w1b = tl.load(Ws1Ptr + t * D + db, mask, other=0.0).to(Cache0.dtype.element_ty)
-            tl.store(Cache2 + col_off, w0a, mask=wmask)
-            tl.store(Cache3 + col_off, w0b, mask=wmask)
-            tl.store(Cache4 + col_off, w1a, mask=wmask)
-            tl.store(Cache5 + col_off, w1b, mask=wmask)
+            _store_half_decode(Cache2, Slot2, t, w0a, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
+            _store_half_decode(Cache3, Slot3, t, w0b, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
+            _store_half_decode(Cache4, Slot4, t, w1a, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
+            _store_half_decode(Cache5, Slot5, t, w1b, mask, head, rem, stride_c_blk, stride_c_h, stride_c_n, N, USED_END)
         if HAS_GDC_LAUNCH:
             tl.extra.cuda.gdc_launch_dependents()
 
@@ -1186,19 +1234,24 @@ def register_vllm_plugin() -> bool:
         if extra_path is not None:
             _init_loop2d_buffers(self, extra_path)
 
-    def _conv_caches_6(self: Any) -> tuple[torch.Tensor, ...]:
-        c0 = self.layers[0].conv_state.kv_cache
-        c1 = self.layers[1].conv_state.kv_cache
+    def _conv_caches_and_meta_6(self: Any) -> tuple[tuple[torch.Tensor, ...], tuple[Any, ...]]:
+        o0 = self.layers[0].conv_state
+        o1 = self.layers[1].conv_state
         if self._loop2d_has_ws or getattr(self, "_loop2d_is_grid", False):
-            return (
-                c0,
-                c1,
-                self.layers[2].conv_state.kv_cache,
-                self.layers[3].conv_state.kv_cache,
-                self.layers[4].conv_state.kv_cache,
-                self.layers[5].conv_state.kv_cache,
+            owners = (
+                o0,
+                o1,
+                self.layers[2].conv_state,
+                self.layers[3].conv_state,
+                self.layers[4].conv_state,
+                self.layers[5].conv_state,
             )
-        return (c0, c1, c0, c0, c0, c0)
+        else:
+            owners = (o0, o1, o0, o0, o0, o0)
+        caches = tuple(o.kv_cache for o in owners)
+        metas = tuple(conv_metadata(o) for o in owners)
+        assert all(m is not None for m in metas)
+        return caches, metas
 
     def _read_state_from_conv_padding(self: Any, positions: torch.Tensor, num_tokens: int) -> torch.Tensor:
         """Read `(1..3, T, D)` carry state from `layers[0..1 or 0..5].conv_state` in ONE Triton launch."""
@@ -1212,10 +1265,7 @@ def register_vllm_plugin() -> bool:
             return state
         half_d = self._l2d_half_d
         blk_pow2 = triton.next_power_of_2(half_d)
-        owner0 = self.layers[0].conv_state
-        m = conv_metadata(owner0)
-        assert m is not None
-        c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
+        (c0, c1, c2, c3, c4, c5), (m0, m1, m2, m3, m4, m5) = _conv_caches_and_meta_6(self)
         _read_carry_fused_kernel[(num_tokens, num_vecs * 2)](
             c0,
             c1,
@@ -1223,17 +1273,37 @@ def register_vllm_plugin() -> bool:
             c3,
             c4,
             c5,
-            m.block_table,
-            m.slot_mapping,
+            m0.block_table,
+            m1.block_table,
+            m2.block_table,
+            m3.block_table,
+            m4.block_table,
+            m5.block_table,
+            m0.slot_mapping,
+            m1.slot_mapping,
+            m2.slot_mapping,
+            m3.slot_mapping,
+            m4.slot_mapping,
+            m5.slot_mapping,
             positions,
-            m.seq_idx,
-            m.query_start,
+            m0.seq_idx,
+            m0.query_start,
             state,
             c0.stride(0),
             c0.stride(1),
             c0.stride(2),
-            m.block_table.stride(0),
-            m.block_table.shape[1],
+            m0.block_table.stride(0),
+            m1.block_table.stride(0),
+            m2.block_table.stride(0),
+            m3.block_table.stride(0),
+            m4.block_table.stride(0),
+            m5.block_table.stride(0),
+            m0.block_table.shape[1],
+            m1.block_table.shape[1],
+            m2.block_table.shape[1],
+            m3.block_table.shape[1],
+            m4.block_table.shape[1],
+            m5.block_table.shape[1],
             c0.shape[2],
             state.stride(0),
             state.stride(1),
@@ -1258,10 +1328,7 @@ def register_vllm_plugin() -> bool:
         blk_pow2 = triton.next_power_of_2(half_d)
         has_wmask = write_mask is not None
         wm_arg = write_mask if has_wmask else state[0, :, 0]
-        owner0 = self.layers[0].conv_state
-        m = conv_metadata(owner0)
-        assert m is not None
-        c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
+        (c0, c1, c2, c3, c4, c5), (m0, m1, m2, m3, m4, m5) = _conv_caches_and_meta_6(self)
         _write_carry_fused_kernel[(num_tokens, num_vecs * 2)](
             state,
             c0,
@@ -1270,7 +1337,12 @@ def register_vllm_plugin() -> bool:
             c3,
             c4,
             c5,
-            m.slot_mapping,
+            m0.slot_mapping,
+            m1.slot_mapping,
+            m2.slot_mapping,
+            m3.slot_mapping,
+            m4.slot_mapping,
+            m5.slot_mapping,
             wm_arg,
             state.stride(0),
             state.stride(1),
@@ -1304,10 +1376,7 @@ def register_vllm_plugin() -> bool:
         has_ws = bool(self._loop2d_has_ws and (ws_out is not None))
         ws0_arg = ws_out[0] if has_ws else core_end_partial
         ws1_arg = ws_out[1] if has_ws else core_end_partial
-        owner0 = self.layers[0].conv_state
-        m = conv_metadata(owner0)
-        assert m is not None
-        c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
+        (c0, c1, c2, c3, c4, c5), (m0, m1, m2, m3, m4, m5) = _conv_caches_and_meta_6(self)
         _update_and_write_decode_static_kernel[(num_tokens, 1)](
             core_end_partial,
             prelude_partial,
@@ -1321,7 +1390,12 @@ def register_vllm_plugin() -> bool:
             c3,
             c4,
             c5,
-            m.slot_mapping,
+            m0.slot_mapping,
+            m1.slot_mapping,
+            m2.slot_mapping,
+            m3.slot_mapping,
+            m4.slot_mapping,
+            m5.slot_mapping,
             0,
             0,
             c0.stride(0),
@@ -1740,9 +1814,7 @@ def register_vllm_plugin() -> bool:
             if is_grid:
                 assert grid_ends is not None
                 if num_tokens > 0:
-                    m_dec = conv_metadata(self.layers[0].conv_state)
-                    assert m_dec is not None
-                    c0, c1, c2, c3, c4, c5 = _conv_caches_6(self)
+                    (c0, c1, c2, c3, c4, c5), (m0, m1, m2, m3, m4, m5) = _conv_caches_and_meta_6(self)
                     blk_h = triton.next_power_of_2(self._l2d_half_d)
                     _update_and_write_decode_static_kernel[(num_tokens, int(prev_state.shape[0]))](
                         grid_ends,
@@ -1757,7 +1829,12 @@ def register_vllm_plugin() -> bool:
                         c3,
                         c4,
                         c5,
-                        m_dec.slot_mapping,
+                        m0.slot_mapping,
+                        m1.slot_mapping,
+                        m2.slot_mapping,
+                        m3.slot_mapping,
+                        m4.slot_mapping,
+                        m5.slot_mapping,
                         grid_ends.stride(0),
                         prev_state.stride(0),
                         c0.stride(0),

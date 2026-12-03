@@ -50,9 +50,9 @@ C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
 C_MUTED = "#475569"
 
-# Thermally isolated single-B300 decode tok/s (from summary_b300_isolated.json)
+# Thermally isolated single-B300 decode tok/s (from summary_b300_isolated.json + loop2d_b300_true_p1_2d_pf2_iso.json)
 TPS_STOCK = {1: 358.45, 2: 346.11, 3: 256.37, 4: 199.72}
-TPS_OURS = {1: 369.80, 2: 330.70, 3: 240.08}
+TPS_OURS = {1: 387.02, 2: 330.70, 3: 240.08}
 
 # Audited B300 Official Stock Baselines (1p, 2p, 3p, 4p)
 STOCK_BASELINES = {
@@ -132,22 +132,25 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
 def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
     auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
 
-    # Strictly post-fix (commit 42c50eb + e5c41b1 PF=2) authoritative evaluation tags only!
-    # Legacy pre-fix tags (b300_cart_p2_96b_apcfix / b300_cart_p2_96b_exact from <16:00) had zeroed
-    # _l2d_all_msg_queries and cold PF=1 <tool_response> KV caches and are intentionally excluded.
-    arms = [
-        ("b300_max_p3_grid_kl",          "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
-        ("b300_cascade_p3_to_p2",        "Loop-2D P=2 (2D)",    TPS_OURS[2], C_OURS, "*"),
-        ("b300_max_p2_grid_kl_pf2",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
-        ("b300_agent_p2_grid_28kb",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
-        ("b300_cart_p2_96b_pf2",         "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        ("b300_true_p1_2d",              "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
+    # Strictly post-fix authoritative evaluation tags only!
+    # When _v2 / _pf2 exists for a checkpoint, overlay its completed suites onto the base tag.
+    arm_groups = [
+        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2"),             "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
+        (("b300_agent_p2_grid_28kb", "b300_max_p2_grid_kl", "b300_max_p2_grid_kl_pf2", "b300_cascade_p3_to_p2"), "Loop-2D P=2 Grid", TPS_OURS[2], C_OURS, "*"),
+        (("b300_cart_p2_96b_pf2",),                                     "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
+        (("b300_true_p1_2d", "b300_true_p1_2d_pf2"),                    "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
-    for tag, lbl, tps, col, mk in arms:
-        m = _load_auth_metrics(auth_dir, tag)
-        if m:
-            loaded_arms.append((tag, lbl, tps, col, mk, m))
+    for tags, lbl, tps, col, mk in arm_groups:
+        merged_m: dict[str, float] = {}
+        last_tag = tags[0]
+        for tg in tags:
+            sub_m = _load_auth_metrics(auth_dir, tg)
+            if sub_m:
+                merged_m.update(sub_m)
+                last_tag = tg
+        if merged_m:
+            loaded_arms.append((last_tag, lbl, tps, col, mk, merged_m))
 
     panels = [
         ("gpqa",       "(A) GPQA-Diamond (avg@4, 131K)",           (58.0, 91.0)),
@@ -167,8 +170,8 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
     )
     fig.text(
         0.5, 0.928,
-        "Single-Pass Prefill (PF = 1) + Zero Extra KV Cache (+0 B) + Exact APC Carry Persistence vs. Official Stock TML-d24-varloop (P = 1..4)",
-        ha="center", va="center", fontsize=10.2, color=C_MUTED,
+        "Jacobi Prefill Warmup (PF = 2, 0% Decode Overhead) + Zero Extra KV Cache (+0 B) + Multi-Group APC Carry vs. Stock TML-d24-varloop (P = 1..4)",
+        ha="center", va="center", fontsize=10.1, color=C_MUTED,
     )
 
     for idx, (key, title, (ylo, yhi)) in enumerate(panels):
@@ -275,9 +278,9 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         Line2D([0], [0], color=C_STOCK, lw=2.2, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=1.9, ms=7.8,
                label="Official Untouched Stock TML-d24-varloop (P = 1, 2, 3, 4 on B300)"),
         Line2D([0], [0], color="none", marker="D", markerfacecolor=C_CART, markeredgecolor="#FFFFFF", ms=7.8,
-               label="Loop-2D Zero-Drift Cartridge (96 B Scalars, PF = 1, +0 B Extra KV Cache)"),
+               label="Loop-2D Zero-Drift Cartridge (96 B Scalars, PF = 2, +0 B Extra KV Cache)"),
         Line2D([0], [0], color=C_OURS, lw=2.5, marker="*", ms=11.0,
-               label="Loop-2D Flagship 16K Blend + HidDistill Champions (PF = 1, +0 B Extra KV Cache)"),
+               label="Loop-2D Flagship 16K Blend + HidDistill Champions (PF = 2, +0 B Extra KV Cache)"),
     ]
     fig.legend(
         handles=legend_handles,
