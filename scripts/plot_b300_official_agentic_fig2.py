@@ -151,7 +151,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
 
     panels = [
         ("gpqa",       "(A) GPQA-Diamond (avg@4, 131K)",           (58.0, 91.0)),
-        ("graphwalks", "(B) GraphWalks BFS 256K (avg@4)",          (15.0, 74.0)),
+        ("graphwalks", "(B) GraphWalks BFS 256K (avg@4)",          (15.0, 78.5)),
         ("mrcr",       "(C) MRCR v2 8n 256K–512K (avg@4)",         (15.0, 104.0)),
         ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (30.0, 54.0)),
         ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 94.0)),
@@ -246,8 +246,8 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
             ours_cands = [
-                (-0.18, 0.15), (-0.22, -0.15), (0.16, 0.15), (0.16, -0.15),
-                (-0.25, 0.02), (-0.14, 0.24), (-0.16, -0.24), (0.00, 0.18),
+                (0.16, 0.13), (-0.18, 0.14), (0.04, 0.15), (-0.22, -0.16),
+                (0.16, -0.16), (-0.25, 0.02), (-0.16, -0.24),
             ]
             for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68
