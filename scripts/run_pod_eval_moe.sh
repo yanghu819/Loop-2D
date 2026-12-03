@@ -38,12 +38,19 @@ fi
 pids=()
 for ((r=0; r<NGPUS; r++)); do
   (
-    sleep "$r"
-    exec env CUDA_VISIBLE_DEVICES="$r" RANK="$r" WORLD_SIZE="$NGPUS" "$PY" scripts/eval_looped_moe.py \
-      --ckpt "$CKPT" --bench-dir "$BENCH_DIR" --out-dir "$OUT_DIR" \
-      --mode "$MODE" --loop-passes "$LPASSES" \
-      --benchmarks "$BENCHES" --samples-per-prob "$SAMPLES" \
-      --rank "$r" --world "$NGPUS" "$@"
+    sleep "$((r + 2))"
+    for _att in 1 2 3; do
+      if env CUDA_VISIBLE_DEVICES="$r" RANK="$r" WORLD_SIZE="$NGPUS" "$PY" scripts/eval_looped_moe.py \
+        --ckpt "$CKPT" --bench-dir "$BENCH_DIR" --out-dir "$OUT_DIR" \
+        --mode "$MODE" --loop-passes "$LPASSES" \
+        --benchmarks "$BENCHES" --samples-per-prob "$SAMPLES" \
+        --rank "$r" --world "$NGPUS" "$@"; then
+        exit 0
+      fi
+      echo "[run_pod_eval_moe] rank=$r attempt=$_att/3 failed; retrying in 6s..." >&2
+      sleep 6
+    done
+    exit 1
   ) > "$OUT_DIR/rank${r}.log" 2>&1 &
   pids+=("$!")
 done
@@ -53,9 +60,15 @@ for pid in "${pids[@]}"; do
   wait "$pid" || rc=$?
 done
 if [ "$rc" -ne 0 ]; then
-  echo "[run_pod_eval_moe] ERROR: one or more shard workers failed (rc=$rc)" >&2
-  tail -n 30 "$OUT_DIR"/rank*.log >&2 || true
-  exit "$rc"
+  all_ok=1
+  for ((r=0; r<NGPUS; r++)); do
+    [ -s "$OUT_DIR/rank${r}.json" ] || all_ok=0
+  done
+  if [ "$all_ok" -eq 0 ]; then
+    echo "[run_pod_eval_moe] ERROR: one or more shard workers failed (rc=$rc)" >&2
+    tail -n 30 "$OUT_DIR"/rank*.log >&2 || true
+    exit "$rc"
+  fi
 fi
 
 "$PY" scripts/score_eval.py --arms "target=$OUT_DIR" --ref target --out "$OUT_DIR/summary.json"
