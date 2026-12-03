@@ -445,6 +445,10 @@ def main() -> None:
     p.add_argument("--core-att-only", action="store_true", help="Keep ONLY g_h_core_att in attnres_2d_minimal (12 scalars at P=1, 24 at P=2, 36 at P=3)")
     p.add_argument("--keep-ws", action="store_true", help="Keep Pass-0 g_h_msg0 (48 scalars) in attnres_2d_minimal at P=1 to wake dormant Core MessageGates")
     p.add_argument("--freeze-moe-experts", action="store_true", help="Freeze sparse MoE expert matrices while training all exact-BF16 Attention/Router/MessageGate/Norm/Query/2D-AttnRes weights")
+    p.add_argument("--freeze-global-attn", action="store_true", help="Freeze Global Full-Attention layers' self_attn, {q,k,v}_input_layernorm, and attention_input to preserve 256K-512K multi-needle QK sharpness")
+    p.add_argument("--freeze-attnres-global", action="store_true", help="Also freeze mlp_input/final_input AttnRes queries on Global Full-Attention layers")
+    p.add_argument("--lr-gate-router", type=float, default=0.0, help="Optional dedicated LR for Core MessageGates (28.3M) + MoE TopKRouter gates (7.1M)")
+    p.add_argument("--elastic-passes", type=str, default="", help="Comma-separated elastic loop depths per step, e.g. '1,2,3' or '1,1,2,3'")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -462,7 +466,8 @@ def main() -> None:
     )
     grad_accum = args.global_seqs_per_step // (world * micro_seqs)
 
-    max_loop_passes = args.loop_passes
+    elastic_list = [int(x) for x in args.elastic_passes.split(",") if x.strip()] if args.elastic_passes.strip() else []
+    max_loop_passes = max(elastic_list) if elastic_list else args.loop_passes
     if args.freeze_backbone:
         args.lr_base = 0.0
         args.lr_attnres_q = 0.0
@@ -666,13 +671,31 @@ def main() -> None:
         for raw_name, param in wrap.named_parameters():
             if not wrapped_to_clean_key(raw_name).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
                 param.requires_grad_(False)
-    elif args.freeze_moe_experts:
+    elif args.freeze_moe_experts or args.freeze_global_attn:
+        global_lids = {i for i in range(cfg.num_hidden_layers) if not cfg.is_sliding_layer(i)}
+        global_attn_subs = [
+            ".self_attn.",
+            ".attn_sconv.",
+            ".q_input_layernorm.",
+            ".k_input_layernorm.",
+            ".v_input_layernorm.",
+            ".attention_input.",
+        ]
+        if max_loop_passes >= 2:
+            global_attn_subs.extend([".k_message_gate.", ".v_message_gate."])
         for raw_name, param in wrap.named_parameters():
-            if ".mlp.experts." in wrapped_to_clean_key(raw_name):
+            cname = wrapped_to_clean_key(raw_name)
+            if args.freeze_moe_experts and ".mlp.experts." in cname:
                 param.requires_grad_(False)
+            elif args.freeze_global_attn and cname.startswith("model.layers."):
+                lid = int(cname.split(".")[2])
+                if lid in global_lids and any(s in cname for s in global_attn_subs):
+                    param.requires_grad_(False)
+                elif args.freeze_attnres_global and lid in global_lids and ".mlp_input." in cname:
+                    param.requires_grad_(False)
 
     replicated_params: list[nn.Parameter] = []
-    base_decay, base_nodecay, attnres_q_p, lambda_p, scalar_p = [], [], [], [], []
+    base_decay, base_nodecay, gate_router_p, attnres_q_p, lambda_p, scalar_p = [], [], [], [], [], []
     attnres_q_sub = ("attention_input.query", "mlp_input.query", "final_input.query", "message_input.query")
     for raw_name, param in wrap.named_parameters():
         if not param.requires_grad:
@@ -686,6 +709,8 @@ def main() -> None:
             lambda_p.append(param)
         elif args.lr_attnres_q > 0.0 and any(s in name for s in attnres_q_sub):
             attnres_q_p.append(param)
+        elif args.lr_gate_router > 0.0 and ("_message_gate." in name or ".mlp.gate.weight" in name):
+            gate_router_p.append(param)
         elif param.ndim >= 2 and "norm" not in name and "embed" not in name:
             base_decay.append(param)
         else:
@@ -696,6 +721,8 @@ def main() -> None:
         adam_base_groups.append({"params": base_decay, "lr": args.lr_base, "weight_decay": 0.01, "kind": "base"})
     if base_nodecay:
         adam_base_groups.append({"params": base_nodecay, "lr": args.lr_base, "weight_decay": 0.0, "kind": "base"})
+    if gate_router_p:
+        adam_base_groups.append({"params": gate_router_p, "lr": args.lr_gate_router, "weight_decay": 0.01, "kind": "gate_router"})
     if attnres_q_p:
         adam_base_groups.append({"params": attnres_q_p, "lr": args.lr_attnres_q, "weight_decay": 0.0, "kind": "attnres_q"})
     adam_extra_groups = []
@@ -740,11 +767,23 @@ def main() -> None:
         step_1 = step + 1
         mult = lr_mult(step)
         freeze_base = args.freeze_backbone or (wrap.m.has_carry and (step < args.freeze_base_steps))
-        step_lp = max_loop_passes
+        step_lp = elastic_list[step % len(elastic_list)] if elastic_list else max_loop_passes
+        if wrap.m.has_carry:
+            if elastic_list:
+                eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
+                eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
+            else:
+                eff_k, eff_bp = args.passes, args.backprop_last
+        else:
+            eff_k, eff_bp = 1, 1
 
         if opt_base is not None:
             for g in opt_base.param_groups:
-                blr = args.lr_attnres_q if g["kind"] == "attnres_q" else args.lr_base
+                blr = (
+                    args.lr_attnres_q
+                    if g["kind"] == "attnres_q"
+                    else (args.lr_gate_router if g["kind"] == "gate_router" else args.lr_base)
+                )
                 g["lr"] = 0.0 if freeze_base else (blr * mult)
         if opt_extra is not None:
             for g in opt_extra.param_groups:
@@ -764,8 +803,8 @@ def main() -> None:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 loss, _ = wrap(
                     ids, lbl, doc,
-                    passes=args.passes if wrap.m.has_carry else 1,
-                    backprop_last=args.backprop_last if wrap.m.has_carry else 1,
+                    passes=eff_k,
+                    backprop_last=eff_bp,
                     active_loop_passes=step_lp,
                     distill_teacher_passes=args.distill_teacher_passes,
                     distill_kl_alpha=args.distill_kl_alpha,
@@ -820,6 +859,11 @@ def main() -> None:
 
         if step_1 % args.eval_every == 0 or step_1 == total_steps:
             ev = evaluate_multipass_fsdp(wrap, val_ds, eval_ks, args.val_seqs, rank, world, device)
+            if elastic_list:
+                ev["by_loop_passes"] = {
+                    f"P{lp}": evaluate_multipass_fsdp(wrap, val_ds, [1, 2, 4, 8], args.val_seqs, rank, world, device, active_loop_passes=lp)
+                    for lp in sorted(set(elastic_list))
+                }
             ev_hard = evaluate_multipass_fsdp(wrap, val_hard_ds, eval_ks, val_hard_ds.n_seqs, rank, world, device) if val_hard_ds is not None else None
             if is_main(rank):
                 tel = wrap.m.collect_telemetry()
