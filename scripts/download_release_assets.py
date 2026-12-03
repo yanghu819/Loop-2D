@@ -160,7 +160,7 @@ def main() -> None:
     sha_map = fetch_sha256_map(assets)
     model_groups = group_multipart_models(assets)
     cartridges = sorted(k for k in assets if k.endswith("_extra.pt"))
-    datasets = sorted(k for k in assets if k.startswith("packed-math-sft-"))
+    datasets = sorted(k for k in assets if k.startswith("packed-") and ".tar" in k)
     benchmarks = sorted(k for k in assets if k.startswith("benchmarks-"))
     evals = sorted(k for k in assets if k.endswith("_logs.tar.gz") or k.startswith("eval_") or k.startswith("summary_"))
 
