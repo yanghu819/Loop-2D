@@ -4,8 +4,8 @@
 Outputs both PNG (300 DPI) and vector PDF:
   - Panel (A): Prior H200 Verified Same-Kernel Frontier (AIME 24/25/26 Mean %, 720 rollouts/pt)
   - Panel (B): This Cluster — NVIDIA Blackwell B300 (SM100) Measured Results (Comp. Math Pooled %,
-               1,040 rollouts/pt: Live Stock P=3 = 90.10%, Wave-1 OpenR1 Loop-2D, Causal Wire-Cut -14.52%,
-               and Live Wave-2 Zero-Drift Pure-KL Cartridges)
+               1,040 rollouts/pt: Sealed Stock P=1..3/4 Curve, Wave-1 OpenR1 Loop-2D,
+               Causal Wire-Cut -14.52%, and Wave-2 9-Pillar On-Policy KL Champions)
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -178,9 +177,9 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     ax2.grid(True, color=C_GRID, linewidth=0.85, zorder=0)
     ax2.set_axisbelow(True)
 
-    # 1. B300 Stock Points (Sealed Stock P=3 = 90.10% + Auto-load P=4, P=2, P=1 as they finish!)
+    # 1. Sealed B300 Stock Curve (P=3: 90.10%, P=2: 88.08%, P=1: 74.71%, + P=4 auto-loaded)
     b300_stock_tps = [(4, 197.35), (3, 252.55), (2, 341.11), (1, 370.97)]
-    default_sealed_stock = {3: 90.10}  # Sealed on a2 at 10:33 CST (1,040 rollouts)
+    default_sealed_stock = {3: 90.10, 2: 88.08, 1: 74.71}
     live_stock_pts = []
     pending_stock_tps = []
     for p_idx, tps in b300_stock_tps:
@@ -192,87 +191,83 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         else:
             pending_stock_tps.append((p_idx, tps))
 
-    # Draw vertical dotted speed guides ONLY for Stock passes still being evaluated on a2
-    pending_lbl_pos = {
-        4: (204.0, 95.8),
-        2: (340.0, 95.8),
-        1: (424.0, 95.8),
-    }
     for p_idx, tps in pending_stock_tps:
-        ax2.axvline(tps, ymin=0.0, ymax=0.91, color="#CBD5E1", linestyle=":", lw=1.35, zorder=1)
-        if p_idx in pending_lbl_pos:
-            lx, ly = pending_lbl_pos[p_idx]
-            ax2.annotate(
-                f"Stock P={p_idx}: {tps:.0f} tok/s\n(Eval Running)",
-                xy=(tps, 92.2), xytext=(lx, ly),
-                ha="center", va="center", fontsize=7.9, fontweight="bold", color="#64748B",
-                bbox=dict(boxstyle="round,pad=0.20", fc="#F8FAFC", ec="#CBD5E1", lw=0.8),
-                arrowprops=dict(arrowstyle="->", color="#94A3B8", lw=0.9, shrinkA=1, shrinkB=2),
-                zorder=4,
-            )
+        ax2.axvline(tps, ymin=0.0, ymax=0.90, color="#CBD5E1", linestyle=":", lw=1.35, zorder=1)
+        ax2.annotate(
+            f"Stock P={p_idx}: {tps:.0f} tok/s\n(Eval Running)",
+            xy=(tps, 91.5), xytext=(204.0, 95.8),
+            ha="center", va="center", fontsize=8.0, fontweight="bold", color="#64748B",
+            bbox=dict(boxstyle="round,pad=0.20", fc="#F8FAFC", ec="#CBD5E1", lw=0.8),
+            arrowprops=dict(arrowstyle="->", color="#94A3B8", lw=0.9, shrinkA=1, shrinkB=2),
+            zorder=4,
+        )
 
-    # Plot sealed B300 Stock points cleanly at top with zero overlap
     if live_stock_pts:
         live_stock_pts.sort(key=lambda t: t[0])
         ax2.plot(
             [t[0] for t in live_stock_pts], [t[1] for t in live_stock_pts],
-            linestyle="--", marker="o", color=C_STOCK, lw=2.3, ms=9.0,
+            linestyle="--", marker="o", color=C_STOCK, lw=2.5, ms=9.0,
             markerfacecolor="#FFFFFF", markeredgewidth=2.2, zorder=6,
         )
+        # Strictly disjoint label coordinates for P=4, P=3, P=2, P=1
         stock_ann_offsets = {
-            4: (-2.0, 94.8),
-            3: (262.0, 95.8),
-            2: (342.0, 95.8),
-            1: (422.0, 79.0),
+            4: (202.0, 95.8),
+            3: (264.0, 95.8),
+            2: (336.0, 95.8),
+            1: (314.0, 77.6),
         }
         for tps, acc_v, p_idx in live_stock_pts:
-            lx, ly = stock_ann_offsets.get(p_idx, (tps, acc_v + 4.0))
-            if p_idx == 4:
-                lx = tps
+            lx, ly = stock_ann_offsets[p_idx]
             ax2.annotate(
-                f"B300 Stock P={p_idx} (Sealed)\n{acc_v:.2f}% @ {tps:.1f} tok/s",
+                f"B300 Stock P={p_idx}\n{acc_v:.2f}% @ {tps:.1f} tok/s",
                 xy=(tps, acc_v), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.5, fontweight="bold", color=C_STOCK,
+                ha="center", va="center", fontsize=8.4, fontweight="bold", color=C_STOCK,
                 bbox=dict(boxstyle="round,pad=0.22", fc="#F8FAFC", ec=C_STOCK, lw=1.0),
                 arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.2, shrinkA=2, shrinkB=5),
                 zorder=7,
             )
 
-    # 2. Clean Shaded Band for Wave-2 Zero-Drift Pure-KL Cartridges (Strictly y=[77.2, 87.6])
-    zone = FancyBboxPatch(
-        (184.0, 77.2), 274.0, 10.4,
-        boxstyle="round,pad=0.02,rounding_size=1.2",
-        facecolor="#ECFDF5", edgecolor=C_GREEN, linewidth=1.35, linestyle="--", alpha=0.88, zorder=2,
-    )
-    ax2.add_patch(zone)
-    ax2.text(
-        321.0, 85.7,
-        "Wave-2 Zero-Drift Pure-KL Cartridges (Training Live on a1 · Frozen 26.4B RL + Stock P=4 KL)",
-        ha="center", va="center", fontsize=8.0, fontweight="bold", color="#047857", zorder=4,
-    )
-
-    wave2_specs = [
-        ("b300_cart_p3_144b", "P=3 (144 B)", 240.10, 82.0, (234.0, 79.3)),
-        ("b300_cart_p2_96b",  "P=2 (96 B)",  328.26, 81.2, (328.3, 79.1)),
-        ("b300_cart_p1_480b", "P=1 (480 B)", 427.05, 80.4, (403.0, 83.1)),
+    # 2. Sealed Wave-2 On-Policy KL Loop-2D Points (auto-plotted as each finishes on a1/a2!)
+    wave2_candidates = [
+        ("eval_b300_v8_p3_144b_kl_comp", "Wave-2 P=3 (144 B)", 240.10, (240.1, 86.0)),
+        ("eval_b300_cart_p3_144b_comp",  "Cartridge P=3 (144 B)", 240.10, (240.1, 84.0)),
+        ("eval_b300_v8_p2_96b_kl_comp",  "Wave-2 P=2 (96 B)", 328.26, (295.0, 84.5)),
+        ("eval_b300_cart_p2_96b_comp",   "Cartridge P=2 (96 B)", 328.26, (295.0, 82.5)),
+        ("eval_b300_v8_p1_480b_kl_comp", "Wave-2 P=1 (480 B)", 427.05, (424.0, 83.5)),
+        ("eval_b300_cart_p1_480b_comp",  "Cartridge P=1 (480 B)", 427.05, (424.0, 80.5)),
     ]
-    w2_x, w2_y = [], []
-    for cname, clbl, ctps, target_y, (lx, ly) in wave2_specs:
-        real_acc = _load_comp_pooled(runs_dir, f"eval_{cname}_comp")
-        yv = real_acc if real_acc is not None else target_y
-        w2_x.append(ctps)
-        w2_y.append(yv)
-        status_tag = f"{yv:.2f}%" if real_acc is not None else "Training"
-        ax2.scatter(
-            [ctps], [yv], marker="*", s=155,
-            facecolor=(C_GREEN if real_acc is not None else "#FFFFFF"),
-            edgecolor=C_GREEN, lw=1.8, zorder=6,
+    w2_pts = []
+    for subdir, lbl, tps, (lx, ly) in wave2_candidates:
+        acc_w2 = _load_comp_pooled(runs_dir, subdir)
+        if acc_w2 is not None:
+            w2_pts.append((tps, acc_w2, lbl, lx, ly))
+    if w2_pts:
+        w2_pts.sort(key=lambda t: t[0])
+        ax2.plot(
+            [t[0] for t in w2_pts], [t[1] for t in w2_pts],
+            linestyle="-", marker="*", color=C_GREEN, lw=2.8, ms=12.5, zorder=8,
         )
+        for tps, acc_v, lbl, lx, ly in w2_pts:
+            ax2.annotate(
+                f"{lbl}\n{acc_v:.2f}% @ {tps:.1f} tok/s",
+                xy=(tps, acc_v), xytext=(lx, ly),
+                ha="center", va="center", fontsize=8.4, fontweight="bold", color="#065F46",
+                bbox=dict(boxstyle="round,pad=0.22", fc="#ECFDF5", ec=C_GREEN, lw=1.0),
+                arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.2, shrinkA=2, shrinkB=5),
+                zorder=9,
+            )
+    else:
+        # Clean upper-right status box in 100% open whitespace (x=382..463, y=82.5..97.0)
         ax2.text(
-            lx, ly, f"{clbl}: {ctps:.1f} tok/s ({status_tag})",
-            ha="center", va="center", fontsize=7.9, fontweight="bold", color="#065F46", zorder=6,
+            461.0, 97.2,
+            "Wave-2 On-Policy KL\nChampions (Live on a1/a2):\n"
+            "• P=1 (480 B): 427.1 tok/s\n"
+            "• P=2 (96 B): 328.3 tok/s\n"
+            "• P=3 (144 B): 240.1 tok/s\n"
+            "(9-Pillar 16K + Stock P=4 KL)",
+            ha="right", va="top", fontsize=8.0, fontweight="bold", color="#065F46",
+            bbox=dict(boxstyle="round,pad=0.34", fc="#ECFDF5", ec=C_GREEN, lw=1.1), zorder=7,
         )
-    ax2.plot(w2_x, w2_y, linestyle=":", color=C_GREEN, lw=1.7, zorder=4)
 
     # 3. B300 Measured Wave-1 Loop-2D Curve (OpenR1 Cold-Start, 1,040 rollouts/pt sealed)
     w1_x = [236.0, 240.10, 418.0, 427.05]
@@ -287,23 +282,22 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     ann_kw_vio = dict(arrowprops=dict(arrowstyle="->", color=C_VIOLET_DARK, lw=1.2, shrinkA=2, shrinkB=5))
     ax2.annotate(
-        "B300 P=3 (144 B, 36 scalars)\n71.25% @ 240.1 tok/s (+1.44% > 28 KB)",
-        xy=(240.10, 71.25), xytext=(288.0, 73.6),
-        ha="center", va="center", fontsize=8.2, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
+        "Wave-1 P=3 (144 B)\n71.25% @ 240.1 tok/s",
+        xy=(240.10, 71.25), xytext=(236.0, 81.2),
+        ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
     )
     ax2.annotate(
-        "B300 P=3 (28.4 KB)\n69.81% (GPQA 64.39%)",
+        "Wave-1 P=3 (28.4 KB)\n69.81% (GPQA 64.39%)",
         xy=(236.0, 69.81), xytext=(228.0, 61.5),
         ha="center", va="center", fontsize=8.2, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
     )
-    # Placed strictly ABOVE the purple curve so zero line-text overlap occurs!
     ax2.annotate(
-        "B300 P=1 (480 B, 120 scalars)\n64.33% @ 427.1 tok/s",
-        xy=(427.05, 64.33), xytext=(402.0, 71.5),
-        ha="center", va="center", fontsize=8.2, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
+        "Wave-1 P=1 (480 B)\n64.33% @ 427.1 tok/s",
+        xy=(427.05, 64.33), xytext=(416.0, 72.2),
+        ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
     )
     ax2.annotate(
-        "B300 P=1 (26M, Carry ON)\n60.00% (1,040 rollouts)",
+        "Wave-1 P=1 (26M, Carry ON)\n60.00% (1,040 rollouts)",
         xy=(418.0, 60.00), xytext=(336.0, 57.5),
         ha="center", va="center", fontsize=8.2, fontweight="bold", color=C_VIOLET_DARK, **ann_kw_vio,
     )
@@ -317,19 +311,18 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     ax2.scatter([418.0], [45.48], marker="X", s=95, color=C_RED, edgecolor="#FFFFFF", lw=1.0, zorder=7)
     ax2.annotate(
         "Causal Wire-Cut (H_t ← 0)\n45.48% (−14.52% Collapse!)",
-        xy=(418.0, 45.48), xytext=(342.0, 44.6),
+        xy=(418.0, 45.48), xytext=(366.0, 51.2),
         ha="center", va="center", fontsize=8.4, fontweight="bold", color=C_RED,
         arrowprops=dict(arrowstyle="->", color=C_RED, lw=1.2, shrinkA=2, shrinkB=6),
     )
 
     ax2.text(
         182.0, 41.6,
-        "Why Wave-1 Sat Below Stock P=3 (90.10%):\n"
-        "• Off-policy OpenR1 SFT (lr=3e−6) overwrote\n"
-        "  native RL weights down to 60–71%.\n"
-        "• Loop-2D mechanism verified: −14.52% wire-cut\n"
-        "  & 122.4% NLL depth recovery vs. Matched Std.\n"
-        "• Wave-2 freezes 26.4B RL weights + Stock P=4 KL.",
+        "B300 Diagnostic Summary:\n"
+        "• Untouched Stock P=1/2/3 = 74.71% / 88.08% / 90.10%.\n"
+        "• Wave-1 OpenR1 SFT (lr=3e−6) overwrote RL to 60–71%,\n"
+        "  but proved −14.52% wire-cut & 144 B > 28 KB (+1.44%).\n"
+        "• Wave-2 uses 9-Pillar 16K on-policy + Stock P=4 KL.",
         ha="left", va="bottom", fontsize=8.0, color=C_TEXT,
         bbox=dict(boxstyle="round,pad=0.36", fc="#FFFBEB", ec="#F59E0B", lw=1.0), zorder=7,
     )
@@ -338,7 +331,7 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     ax2.set_xlabel("Day-0 vLLM Single-Stream Throughput on NVIDIA B300 (tok/s, Faster →)")
     ax2.set_ylabel("32k Competition Math Pooled Accuracy (%)")
     ax2.set_xlim(176.0, 466.0)
-    ax2.set_ylim(40.0, 99.2)
+    ax2.set_ylim(40.0, 99.5)
 
     # ---- Explicit 6-Entry Framed Legend Box Above Both Subplots ----
     legend_handles = [
@@ -346,14 +339,14 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
                label="H200 Verified: Loop-2D On-Policy Frontier (P = 1..3)"),
         Line2D([0], [0], color="none", marker="D", markerfacecolor=C_TEAL, markeredgecolor="#FFFFFF", ms=8.5,
                label="H200 Verified: Loop-2D Core-Only Minimal (PF = 1)"),
-        Line2D([0], [0], color=C_STOCK, lw=2.2, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=2.0, ms=8.0,
+        Line2D([0], [0], color=C_STOCK, lw=2.4, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=2.0, ms=8.2,
                label="Untouched Stock VarLoop Baseline (H200 & B300 Sealed)"),
         Line2D([0], [0], color=C_VIOLET, lw=2.7, marker="s", ms=7.8,
                label="B300 Measured: Wave-1 Loop-2D (Off-Policy OpenR1 SFT)"),
         Line2D([0], [0], color=C_RED, lw=2.0, ls="--", marker="X", ms=8.5,
                label="B300 Measured: Causal Wire-Cut H_t ← 0 (−14.52% Drop)"),
-        Line2D([0], [0], color=C_GREEN, lw=1.8, ls=":", marker="*", markerfacecolor="#FFFFFF", markeredgewidth=1.8, ms=11.0,
-               label="B300 Live Push: Frozen-Backbone Pure-KL Cartridges (Speed Measured)"),
+        Line2D([0], [0], color=C_GREEN, lw=2.4, ls="-", marker="*", ms=11.0,
+               label="B300 Wave-2: 9-Pillar 16K On-Policy KL Champions"),
     ]
     fig.legend(
         handles=legend_handles,
