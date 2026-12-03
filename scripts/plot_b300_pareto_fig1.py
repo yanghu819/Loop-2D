@@ -177,9 +177,9 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     ax2.grid(True, color=C_GRID, linewidth=0.85, zorder=0)
     ax2.set_axisbelow(True)
 
-    # 1. Sealed B300 Stock Curve (P=3: 90.10%, P=2: 88.08%, P=1: 74.71%, + P=4 auto-loaded)
-    b300_stock_tps = [(4, 197.35), (3, 252.55), (2, 341.11), (1, 370.97)]
-    default_sealed_stock = {3: 90.10, 2: 88.08, 1: 74.71}
+    # 1. Sealed B300 Stock Curve (Thermally Isolated Single-B300 vLLM tok/s + 1,040 rollouts/pt)
+    b300_stock_tps = [(4, 199.72), (3, 256.37), (2, 346.11), (1, 358.45)]
+    default_sealed_stock = {4: 90.96, 3: 90.10, 2: 88.08, 1: 74.71}
     live_stock_pts = []
     pending_stock_tps = []
     for p_idx, tps in b300_stock_tps:
@@ -193,14 +193,6 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     for p_idx, tps in pending_stock_tps:
         ax2.axvline(tps, ymin=0.0, ymax=0.90, color="#CBD5E1", linestyle=":", lw=1.35, zorder=1)
-        ax2.annotate(
-            f"Stock P={p_idx}: {tps:.0f} tok/s\n(Eval Running)",
-            xy=(tps, 91.5), xytext=(204.0, 95.8),
-            ha="center", va="center", fontsize=8.0, fontweight="bold", color="#64748B",
-            bbox=dict(boxstyle="round,pad=0.20", fc="#F8FAFC", ec="#CBD5E1", lw=0.8),
-            arrowprops=dict(arrowstyle="->", color="#94A3B8", lw=0.9, shrinkA=1, shrinkB=2),
-            zorder=4,
-        )
 
     if live_stock_pts:
         live_stock_pts.sort(key=lambda t: t[0])
@@ -209,32 +201,30 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
             linestyle="--", marker="o", color=C_STOCK, lw=2.5, ms=9.0,
             markerfacecolor="#FFFFFF", markeredgewidth=2.2, zorder=6,
         )
-        # Strictly disjoint label coordinates for P=4, P=3, P=2, P=1
         stock_ann_offsets = {
-            4: (202.0, 95.8),
-            3: (264.0, 95.8),
-            2: (336.0, 95.8),
-            1: (314.0, 77.6),
+            4: (202.0, 96.2),
+            3: (264.0, 96.2),
+            2: (336.0, 96.2),
+            1: (308.0, 75.5),
         }
         for tps, acc_v, p_idx in live_stock_pts:
             lx, ly = stock_ann_offsets[p_idx]
             ax2.annotate(
                 f"B300 Stock P={p_idx}\n{acc_v:.2f}% @ {tps:.1f} tok/s",
                 xy=(tps, acc_v), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.4, fontweight="bold", color=C_STOCK,
+                ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_STOCK,
                 bbox=dict(boxstyle="round,pad=0.22", fc="#F8FAFC", ec=C_STOCK, lw=1.0),
                 arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.2, shrinkA=2, shrinkB=5),
                 zorder=7,
             )
 
-    # 2. Sealed Wave-2 On-Policy KL Loop-2D Points (auto-plotted as each finishes on a1/a2!)
+    # 2. Sealed Wave-2 On-Policy KL + HidDistill Loop-2D Points (auto-plotted as each finishes on a1/a2!)
     wave2_candidates = [
-        ("eval_b300_v8_p3_144b_kl_comp", "Wave-2 P=3 (144 B)", 240.10, (240.1, 86.0)),
-        ("eval_b300_cart_p3_144b_comp",  "Cartridge P=3 (144 B)", 240.10, (240.1, 84.0)),
-        ("eval_b300_v8_p2_96b_kl_comp",  "Wave-2 P=2 (96 B)", 328.26, (295.0, 84.5)),
-        ("eval_b300_cart_p2_96b_comp",   "Cartridge P=2 (96 B)", 328.26, (295.0, 82.5)),
-        ("eval_b300_v8_p1_480b_kl_comp", "Wave-2 P=1 (480 B)", 427.05, (424.0, 83.5)),
-        ("eval_b300_cart_p1_480b_comp",  "Cartridge P=1 (480 B)", 427.05, (424.0, 80.5)),
+        ("eval_b300_max_p3_grid_kl_comp",          "Max-Pareto P=3 Grid",    240.11, (214.0, 86.2)),
+        ("eval_b300_max_p2_grid_kl_comp",          "Max-Pareto P=2 Grid",    330.70, (418.0, 95.8)),
+        ("eval_b300_v8_p2_96b_kl_lossless_comp",   "Wave-2 KL P=2 (96 B)",   330.70, (418.0, 90.2)),
+        ("eval_b300_cart_p2_96b_comp",             "Zero-Drift P=2 (96 B)",  330.70, (292.0, 83.2)),
+        ("eval_b300_max_p1_2d_kl_comp",            "Max-Pareto P=1 (2D)",    371.91, (418.0, 84.4)),
     ]
     w2_pts = []
     for subdir, lbl, tps, (lx, ly) in wave2_candidates:
