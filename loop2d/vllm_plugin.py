@@ -1690,6 +1690,12 @@ def register_vllm_plugin() -> bool:
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if not getattr(self, "_loop2d_enabled", False):
             return orig_forward(self, positions, inputs_embeds)
+        if not getattr(self, "_l2d_msgq_synced", False):
+            if hasattr(self, "_l2d_all_msg_queries"):
+                self._l2d_all_msg_queries.copy_(
+                    torch.cat([self.message_queries[idx] for idx in range(len(self.loop_core))], dim=0)
+                )
+            self._l2d_msgq_synced = True
 
         m0 = conv_metadata(self.layers[0].conv_state)
         if m0 is None:
@@ -1876,7 +1882,17 @@ def register_vllm_plugin() -> bool:
             return out_final, [*aux_final, out_final]
         return out_final
 
+    orig_pwal = ink_loop.Inkling2LoopModel.process_weights_after_loading
+
+    def patched_pwal(self: Any) -> None:
+        orig_pwal(self)
+        if getattr(self, "_loop2d_enabled", False) and hasattr(self, "_l2d_all_msg_queries"):
+            self._l2d_all_msg_queries.copy_(
+                torch.cat([self.message_queries[idx] for idx in range(len(self.loop_core))], dim=0)
+            )
+
     ink_loop.Inkling2LoopModel.__init__ = patched_init
+    ink_loop.Inkling2LoopModel.process_weights_after_loading = patched_pwal
     ink_loop.Inkling2LoopModel.forward = patched_forward
     _PLUGIN_REGISTERED = True
     return True
