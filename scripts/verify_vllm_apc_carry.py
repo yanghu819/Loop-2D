@@ -33,6 +33,7 @@ def _run_one(model_dir: str, extra_pt: str, loop_passes: int, minimal: bool, apc
         tensor_parallel_size=1,
         max_model_len=8192,
         gpu_memory_utilization=0.65,
+        enforce_eager=True,
         enable_prefix_caching=apc,
         hf_overrides={"text_config": {"loop_num_passes": loop_passes, "loop_share_cache": False}},
     )
