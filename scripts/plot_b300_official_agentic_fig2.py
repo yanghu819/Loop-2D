@@ -132,13 +132,12 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
 def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
     auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
 
-    # Strictly post-fix authoritative evaluation tags only!
-    # When _v2 / _pf2 exists for a checkpoint, overlay its completed suites onto the base tag.
+    # Strictly post-fix authoritative evaluation tags only (never include pre-2e557ed scrambled-slot tags)!
     arm_groups = [
         (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2"),             "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
-        (("b300_agent_p2_grid_28kb", "b300_max_p2_grid_kl", "b300_max_p2_grid_kl_pf2", "b300_cascade_p3_to_p2"), "Loop-2D P=2 Grid", TPS_OURS[2], C_OURS, "*"),
-        (("b300_cart_p2_96b_pf2",),                                     "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        (("b300_true_p1_2d", "b300_true_p1_2d_pf2"),                    "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
+        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_cascade_p3_to_p2"), "Loop-2D P=2 Grid", TPS_OURS[2], C_OURS, "*"),
+        (("b300_cart_p2_96b_v2",),                                      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
+        (("b300_true_p1_2d_pf2",),                                      "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
     for tags, lbl, tps, col, mk in arm_groups:
@@ -248,15 +247,20 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             kl_only = [t for t in ours_pts if t[4] == "*"]
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
-            ours_cands = [
-                (0.16, 0.13), (-0.18, 0.14), (0.04, 0.15), (-0.22, -0.16),
-                (0.16, -0.16), (-0.25, 0.02), (-0.16, -0.24),
+            ours_cands_high = [
+                (0.15, 0.12), (-0.16, 0.13), (0.04, 0.14), (0.20, 0.08),
+                (-0.20, -0.16), (0.16, -0.16), (-0.16, -0.22),
+            ]
+            ours_cands_low = [
+                (0.16, -0.16), (-0.18, -0.16), (0.16, 0.13), (-0.18, 0.14),
+                (0.04, 0.15), (-0.25, 0.02), (-0.16, -0.24),
             ]
             for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68
                 ax.scatter([x_v], [y_v], marker=mk, s=sz, color=col, edgecolor="#FFFFFF", lw=1.0, zorder=8)
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                tx, ty = _pick_box(xn, yn, bw=0.27, bh=0.135, cands=ours_cands)
+                cands_use = ours_cands_high if yn >= 0.62 else ours_cands_low
+                tx, ty = _pick_box(xn, yn, bw=0.27, bh=0.13, cands=cands_use)
                 ax.annotate(
                     f"{lbl}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),

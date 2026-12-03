@@ -229,20 +229,21 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
     )
     p1_dir = "eval_b300_true_p1_2d_comp_v2" if (runs_dir and (runs_dir / "eval_b300_true_p1_2d_comp_v2" / "summary.json").is_file()) else "eval_b300_true_p1_2d_comp"
     flagship_candidates = [
-        (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (226.0, 91.4), C_GREEN, "*"),
-        (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (305.0, 90.6), C_GREEN, "*"),
-        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (382.0, 88.2), C_GREEN, "*"),
+        (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
+        (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (315.0, 90.8), C_GREEN, "*"),
+        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (398.0, 81.8), C_GREEN, "*"),
     ]
     cartridge_candidates = [
-        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (378.0, 84.8)),
-        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (382.0, 80.2)),
+        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (376.0, 86.8)),
+        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (292.0, 75.5)),
     ]
 
     fl_pts = []
     for subdir, lbl, tps, (lx, ly), col, mk in flagship_candidates:
         res_f = _load_aime_mean_and_pooled(runs_dir, subdir)
         if res_f is not None:
-            fl_pts.append((tps, res_f[0], res_f[1], lbl, lx, ly))
+            eff_ly = max(res_f[0] + 8.2, 81.5) if "P=1" in lbl else ly
+            fl_pts.append((tps, res_f[0], res_f[1], lbl, lx, eff_ly))
     if fl_pts:
         fl_pts.sort(key=lambda t: t[0])
         ax2.plot(
@@ -254,8 +255,8 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
             ax2.annotate(
                 f"{lbl}{extra_tag}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pooled)\n@ {tps:.1f} tok/s",
                 xy=(tps, aime_v), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.4, fontweight="bold", color="#065F46",
-                bbox=dict(boxstyle="round,pad=0.26", fc="#ECFDF5", ec=C_GREEN, lw=1.2),
+                ha="center", va="center", fontsize=8.3, fontweight="bold", color="#065F46",
+                bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C_GREEN, lw=1.2),
                 arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.4, shrinkA=2, shrinkB=6),
                 zorder=9,
             )
@@ -272,7 +273,7 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
                 zorder=8,
             )
 
-    # Horizontal dashed reference line showing Loop-2D P=2 Grid (85.97%) > B300 Stock P=3 (85.83%)!
+    # Horizontal dashed reference line showing Loop-2D P=2 Grid > B300 Stock P=3 (85.83%)!
     if any("P=2" in t[3] and t[1] > 85.83 for t in fl_pts):
         ax2.plot([256.37, 330.70], [85.83, 85.83], linestyle=":", color=C_GREEN, lw=1.5, zorder=4)
         ax2.annotate(
@@ -280,26 +281,49 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
             arrowprops=dict(arrowstyle="-|>", color=C_GREEN, lw=1.5, ls=":"), zorder=4,
         )
         ax2.text(
-            282.0, 87.55, "1.29× Faster + Higher AIME",
-            ha="center", va="center", fontsize=8.1, fontweight="bold", color="#065F46",
+            284.0, 87.35, "1.29× Faster + Higher AIME",
+            ha="center", va="center", fontsize=8.0, fontweight="bold", color="#065F46",
             bbox=dict(boxstyle="round,pad=0.20", fc="#FFFFFF", ec=C_GREEN, lw=0.9), zorder=9,
         )
 
+    # Up-and-right callout arrow from B300 Stock P=1 (358.45, 65.56) -> Loop-2D P=1 (387.02, p1_y)!
+    p1_matches = [t for t in fl_pts if "P=1" in t[3]]
+    if p1_matches:
+        p1_tps, p1_aime, p1_pool, _, _, _ = p1_matches[0]
+        gain_p1 = p1_aime - 65.56
+        ax2.annotate(
+            "", xy=(p1_tps - 1.5, p1_aime - 0.65), xytext=(359.8, 66.25),
+            arrowprops=dict(arrowstyle="-|>,head_length=0.58,head_width=0.34", color=C_GREEN, lw=2.1),
+            zorder=7,
+        )
+        ax2.text(
+            390.5, 69.2,
+            f"+{gain_p1:.2f}% AIME\n& 1.08× Faster!",
+            ha="center", va="center", fontsize=8.1, fontweight="bold", color="#065F46",
+            bbox=dict(boxstyle="round,pad=0.23", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=9,
+        )
+
+    p3_m = next((t for t in fl_pts if "P=3" in t[3]), None)
+    p2_m = next((t for t in fl_pts if "P=2" in t[3]), None)
+    p1_m = next((t for t in fl_pts if "P=1" in t[3]), None)
+    box_lines = ["Post-Fix B300 Frontier (1,040 Rollouts/pt):"]
+    if p2_m is not None:
+        box_lines.append(f"• Loop-2D P=2: {p2_m[1]:.2f}% AIME ({p2_m[2]:.2f}% Pooled) > Stock P=3 at 1.29× TPS")
+    if p3_m is not None:
+        box_lines.append(f"• Loop-2D P=3: {p3_m[1]:.2f}% AIME ({p3_m[2]:.2f}% Pooled); τ² 86.69% > Stock P=4")
+    if p1_m is not None:
+        box_lines.append(f"• Loop-2D P=1: {p1_m[1]:.2f}% AIME ({p1_m[2]:.2f}% Pooled) @ 387.0 tok/s (1.08× TPS)")
     ax2.text(
-        182.0, 64.2,
-        "Live B300 Measurements (720 AIME / 1,040 Total Rollouts/pt):\n"
-        "• Loop-2D P=3 Grid: 86.67% AIME, 100.00% AMC 23, 90.77% Pooled!\n"
-        "• Loop-2D P=2 Grid: 85.97% AIME (90.00% Pooled) > Stock P=3\n"
-        "  (85.83%) at 1.29× TPS; Official GPQA: P=3 82.70% > Stock P=4!\n"
-        "• Loop-2D P=1 Progressive Cascade training live on 8× B300.",
-        ha="left", va="bottom", fontsize=8.1, color=C_TEXT,
-        bbox=dict(boxstyle="round,pad=0.38", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=7,
+        180.0, 64.0,
+        "\n".join(box_lines),
+        ha="left", va="bottom", fontsize=7.9, color=C_TEXT,
+        bbox=dict(boxstyle="round,pad=0.36", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=7,
     )
 
     ax2.set_title("(B) This Cluster: NVIDIA B300 (SM100) Frontier (AIME 24/25/26 Mean %)", pad=11, color=C_TEXT)
     ax2.set_xlabel("Day-0 vLLM Single-Stream Throughput on NVIDIA B300 (tok/s, Faster →)")
     ax2.set_ylabel("AIME 24 / 25 / 26 Mean Accuracy (%)")
-    ax2.set_xlim(176.0, 422.0)
+    ax2.set_xlim(176.0, 434.0)
     ax2.set_ylim(62.5, 93.2)
 
     # ---- Explicit 5-Entry Framed Legend Box Above Both Subplots ----
