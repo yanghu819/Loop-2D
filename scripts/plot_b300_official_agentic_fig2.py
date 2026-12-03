@@ -207,10 +207,10 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
                 pen = 0.0
                 # Penalize overlap with already placed label boxes
                 for p0, p1, p2, p3 in placed_boxes:
-                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.025)
-                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.025)
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.03)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.03)
                     if ox > 0 and oy > 0:
-                        pen += 8000.0 * ox * oy
+                        pen += 40000.0 * ox * oy
                 # Strongly penalize covering any plotted marker
                 for px, py in all_pts_norm:
                     if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
@@ -239,13 +239,13 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         )
         stock_cands = {
             4: [(0.02, -0.13), (0.02, 0.12), (0.10, -0.12)],
-            3: [(0.00, -0.13), (0.10, 0.11), (-0.08, 0.13), (0.08, -0.13)],
+            3: [(0.00, -0.13), (-0.08, 0.14), (0.11, 0.11), (0.08, -0.13)],
             2: [(-0.07, -0.13), (0.06, 0.13), (-0.12, 0.12)],
             1: [(0.115, 0.04), (0.105, 0.12), (-0.11, 0.02)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-            tx, ty = _pick_box(xn, yn, bw=0.135, bh=0.11, cands=stock_cands[p_i])
+            tx, ty = _pick_box(xn, yn, bw=0.155, bh=0.12, cands=stock_cands[p_i])
             ax.annotate(
                 f"P={p_i}\n{y_v:.1f}%",
                 xy=(x_v, y_v), xytext=(tx, ty),
@@ -262,14 +262,15 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
             if len(kl_only) >= 2:
                 ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
             ours_cands = [
-                (0.02, 0.15), (-0.11, 0.14), (0.12, 0.14), (0.04, -0.17),
-                (0.13, -0.16), (-0.15, -0.16), (-0.15, -0.23),
+                (0.02, 0.16), (-0.11, 0.15), (0.12, 0.15), (-0.11, -0.18),
+                (-0.05, -0.19), (0.02, -0.19), (-0.06, -0.23), (0.13, -0.17),
+                (-0.16, -0.24), (0.02, -0.28), (-0.10, -0.30),
             ]
             for x_v, y_v, lbl, col, mk in ours_pts:
                 sz = 135 if mk == "*" else 68
                 ax.scatter([x_v], [y_v], marker=mk, s=sz, color=col, edgecolor="#FFFFFF", lw=1.0, zorder=8)
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                tx, ty = _pick_box(xn, yn, bw=0.24, bh=0.13, cands=ours_cands)
+                tx, ty = _pick_box(xn, yn, bw=0.295, bh=0.145, cands=ours_cands)
                 ax.annotate(
                     f"{lbl}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),
@@ -293,7 +294,7 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         Line2D([0], [0], color="none", marker="D", markerfacecolor=C_CART, markeredgecolor="#FFFFFF", ms=7.8,
                label="Loop-2D Zero-Drift Cartridge (96 B Scalars, PF = 2, +0 B Extra KV Cache)"),
         Line2D([0], [0], color=C_OURS, lw=2.5, marker="*", ms=11.0,
-               label="Loop-2D Flagship 16K Blend + HidDistill Champions (PF = 2, +0 B Extra KV Cache)"),
+               label="Loop-2D Flagship 16K Blend + HidDistill Champions (PF = 2–4, +0 B Extra KV Cache)"),
     ]
     fig.legend(
         handles=legend_handles,
