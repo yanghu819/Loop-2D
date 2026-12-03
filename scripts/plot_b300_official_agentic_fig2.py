@@ -52,7 +52,7 @@ C_MUTED = "#475569"
 
 # Thermally isolated single-B300 decode tok/s (from summary_b300_isolated.json)
 TPS_STOCK = {1: 358.45, 2: 346.11, 3: 256.37, 4: 199.72}
-TPS_OURS = {1: 371.91, 2: 330.70, 3: 240.11}
+TPS_OURS = {1: 369.80, 2: 330.70, 3: 240.08}
 
 # Audited B300 Official Stock Baselines (1p, 2p, 3p, 4p)
 STOCK_BASELINES = {
@@ -65,11 +65,11 @@ STOCK_BASELINES = {
 }
 
 
-def _score_jsonl_avg(path: Path, keys: tuple[str, ...]) -> float | None:
+def _score_jsonl_avg(path: Path, keys: tuple[str, ...], min_rows: int = 1) -> float | None:
     if not path.is_file():
         return None
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if not rows:
+    if len(rows) < min_rows:
         return None
     vals = []
     for r in rows:
@@ -77,7 +77,7 @@ def _score_jsonl_avg(path: Path, keys: tuple[str, ...]) -> float | None:
             if k in r and r[k] is not None:
                 vals.append(float(r[k]))
                 break
-    return (sum(vals) / len(vals) * 100.0) if vals else None
+    return (sum(vals) / len(vals) * 100.0) if len(vals) >= min_rows else None
 
 
 def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
@@ -86,22 +86,22 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
         return out
     os_dir = auth_dir / "official_single" / tag
     if (os_dir / "gpqa_diamond_high.jsonl").is_file():
-        v = _score_jsonl_avg(os_dir / "gpqa_diamond_high.jsonl", ("correct", "score"))
+        v = _score_jsonl_avg(os_dir / "gpqa_diamond_high.jsonl", ("correct", "score"), min_rows=792)
         if v is not None:
             out["gpqa"] = v
     if (os_dir / "graphwalks_bfs_256k.jsonl").is_file():
-        v = _score_jsonl_avg(os_dir / "graphwalks_bfs_256k.jsonl", ("score", "correct"))
+        v = _score_jsonl_avg(os_dir / "graphwalks_bfs_256k.jsonl", ("score", "correct"), min_rows=400)
         if v is not None:
             out["graphwalks"] = v
     if (os_dir / "mrcr_8n_256k_512k.jsonl").is_file():
-        v = _score_jsonl_avg(os_dir / "mrcr_8n_256k_512k.jsonl", ("score", "correct"))
+        v = _score_jsonl_avg(os_dir / "mrcr_8n_256k_512k.jsonl", ("score", "correct"), min_rows=400)
         if v is not None:
             out["mrcr"] = v
 
     bf_dir = auth_dir / "bfcl_v4" / tag
     splits = ["multi_turn_base.jsonl", "multi_turn_long_context.jsonl", "multi_turn_miss_func.jsonl", "multi_turn_miss_param.jsonl"]
     if all((bf_dir / s).is_file() for s in splits):
-        sv = [_score_jsonl_avg(bf_dir / s, ("valid", "score")) for s in splits]
+        sv = [_score_jsonl_avg(bf_dir / s, ("valid", "score"), min_rows=200) for s in splits]
         if all(x is not None for x in sv):
             out["bfcl"] = sum(x for x in sv if x is not None) / 4.0
 
@@ -122,7 +122,7 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
                     break
         else:
             for jf in sorted(glob.glob(str(sw_dir / "*.jsonl"))):
-                v = _score_jsonl_avg(Path(jf), ("resolved", "correct", "valid", "score"))
+                v = _score_jsonl_avg(Path(jf), ("resolved", "correct", "valid", "score"), min_rows=155)
                 if v is not None:
                     out["swebench"] = v
                     break
@@ -134,11 +134,11 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
 
     arms = [
         ("b300_max_p3_grid_kl",          "Loop-2D P=3 Grid",    TPS_OURS[3], C_OURS, "*"),
-        ("b300_max_p2_grid_kl",          "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
-        ("b300_v8_p2_96b_kl_lossless",   "Loop-2D P=2 (96B KL)", TPS_OURS[2], C_OURS, "*"),
+        ("b300_max_p2_grid_kl_pf2",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
+        ("b300_agent_p2_grid_28kb",      "Loop-2D P=2 Grid",    TPS_OURS[2], C_OURS, "*"),
         ("b300_cart_p2_96b_apcfix",      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
         ("b300_cart_p2_96b_exact",       "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        ("b300_max_p1_2d_kl",            "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
+        ("b300_true_p1_2d",              "Loop-2D P=1 (2D)",    TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
     for tag, lbl, tps, col, mk in arms:

@@ -222,13 +222,13 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
 
     # 2. Sealed B300 Loop-2D Pareto Frontier & Cartridges (exact same AIME 24/25/26 Mean % metric!)
     flagship_candidates = [
-        ("eval_b300_max_p3_grid_kl_comp",        "Loop-2D P=3 Grid",       240.11, (226.0, 91.2), C_GREEN, "*"),
-        ("eval_b300_max_p2_grid_kl_comp",        "Loop-2D P=2 Grid",       330.70, (298.0, 90.6), C_GREEN, "*"),
-        ("eval_b300_max_p1_2d_kl_comp",          "Loop-2D P=1 (2D)",       371.91, (372.0, 88.2), C_GREEN, "*"),
+        ("eval_b300_max_p3_grid_kl_comp",        "Loop-2D P=3 Grid",       240.08, (226.0, 91.4), C_GREEN, "*"),
+        ("eval_b300_max_p2_grid_kl_comp",        "Loop-2D P=2 Grid",       330.70, (305.0, 90.6), C_GREEN, "*"),
+        ("eval_b300_true_p1_2d_comp",            "Loop-2D P=1 (2D)",       369.80, (374.0, 88.2), C_GREEN, "*"),
     ]
     cartridge_candidates = [
-        ("eval_b300_v8_p2_96b_kl_lossless_comp", "Loop-2D Min P=2 (96 B)", 330.70, (376.0, 86.8)),
-        ("eval_b300_cart_p2_96b_comp",           "Zero-Drift P=2 (96 B)",  330.70, (382.0, 80.8)),
+        ("eval_b300_v8_p2_96b_kl_lossless_comp", "Loop-2D Min P=2 (96 B)", 330.70, (378.0, 86.6)),
+        ("eval_b300_cart_p2_96b_comp",           "Zero-Drift P=2 (96 B)",  330.70, (382.0, 80.6)),
     ]
 
     fl_pts = []
@@ -245,9 +245,9 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         for tps, aime_v, pool_v, lbl, lx, ly in fl_pts:
             extra_tag = " (> Stock P=3!)" if ("P=2" in lbl and aime_v > 85.83) else ""
             ax2.annotate(
-                f"{lbl}{extra_tag}\n{aime_v:.2f}% AIME (90.00% Pooled)\n@ {tps:.1f} tok/s",
+                f"{lbl}{extra_tag}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pooled)\n@ {tps:.1f} tok/s",
                 xy=(tps, aime_v), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.6, fontweight="bold", color="#065F46",
+                ha="center", va="center", fontsize=8.4, fontweight="bold", color="#065F46",
                 bbox=dict(boxstyle="round,pad=0.26", fc="#ECFDF5", ec=C_GREEN, lw=1.2),
                 arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.4, shrinkA=2, shrinkB=6),
                 zorder=9,
@@ -273,18 +273,19 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
             arrowprops=dict(arrowstyle="-|>", color=C_GREEN, lw=1.5, ls=":"), zorder=4,
         )
         ax2.text(
-            293.5, 86.55, "1.29× Faster + Higher AIME",
-            ha="center", va="bottom", fontsize=8.1, fontweight="bold", color="#065F46",
+            282.0, 87.55, "1.29× Faster + Higher AIME",
+            ha="center", va="center", fontsize=8.1, fontweight="bold", color="#065F46",
+            bbox=dict(boxstyle="round,pad=0.20", fc="#FFFFFF", ec=C_GREEN, lw=0.9), zorder=9,
         )
 
     ax2.text(
         182.0, 64.2,
         "Live B300 Measurements (720 AIME / 1,040 Total Rollouts/pt):\n"
+        "• Loop-2D P=3 Grid: 86.67% AIME, 100.00% AMC 23, 90.77% Pooled!\n"
         "• Loop-2D P=2 Grid: 85.97% AIME (90.00% Pooled) > Stock P=3\n"
-        "  (85.83%) at 1.29× throughput (+2.64% over Stock P=2 83.33%)!\n"
-        "• GPQA-Diamond: 79.80% > Stock P=2 (78.28%, +1.52%, 0% trunc).\n"
-        "• Causal Wire-Cut (H_t ← 0): −14.52% drop; P=3 & P=1 training live.",
-        ha="left", va="bottom", fontsize=8.2, color=C_TEXT,
+        "  (85.83%) at 1.29× TPS; Official GPQA: P=3 82.70% > Stock P=4!\n"
+        "• Loop-2D P=1 Progressive Cascade training live on 8× B300.",
+        ha="left", va="bottom", fontsize=8.1, color=C_TEXT,
         bbox=dict(boxstyle="round,pad=0.38", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=7,
     )
 
