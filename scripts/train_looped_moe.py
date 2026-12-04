@@ -879,13 +879,13 @@ def main() -> None:
             if elastic_list:
                 if train_ds.seq_len >= 24576:
                     eff_k = 5 if step_lp == 1 else (3 if step_lp >= 3 else 4)
-                    eff_bp = min(args.backprop_last, 2) if step_lp <= 3 else 1
+                    eff_bp = min(args.backprop_last, 2) if step_lp <= 2 else 1
                 else:
                     eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
                     eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
             else:
                 eff_k = args.passes
-                eff_bp = (min(args.backprop_last, 2) if step_lp <= 3 else 1) if train_ds.seq_len >= 24576 else args.backprop_last
+                eff_bp = (min(args.backprop_last, 2) if step_lp <= 2 else 1) if train_ds.seq_len >= 24576 else args.backprop_last
                 eff_bp = min(eff_k, eff_bp)
         else:
             eff_k, eff_bp = 1, 1
