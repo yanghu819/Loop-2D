@@ -841,18 +841,15 @@ def main() -> None:
     opt_extra_by_p: dict[int, torch.optim.AdamW] = {}
 
     def _mask_deep_bank_(bank: dict[str, nn.Parameter], lp_val: int) -> None:
-        if not args.clean_deep_passes or lp_val < 3:
-            return
         with torch.no_grad():
-            for mk in ("g_h_msg0", "g_h_msg0_pool"):
-                if mk in bank:
-                    bank[mk].zero_()
-            if "g_h_core_att" in bank and bank["g_h_core_att"].shape[0] >= 12:
-                bank["g_h_core_att"][[5, 11]] = 0.0
-            if "g_h_core_mlp" in bank and bank["g_h_core_mlp"].shape[0] >= 12:
-                bank["g_h_core_mlp"][[5, 11]] = 0.0
-            if "g_h_msg_pool" in bank and bank["g_h_msg_pool"].shape[0] >= 12:
-                bank["g_h_msg_pool"][[5, 11]] = 0.0
+            if args.lock_global_carry or args.clean_deep_passes:
+                for gk in ("g_h_core_att", "g_h_core_mlp", "g_h_msg_pool", "g_h_msg0", "g_h_msg0_pool"):
+                    if gk in bank and bank[gk].shape[0] >= 12:
+                        bank[gk][[5, 11]] = 0.0
+            if args.clean_deep_passes and lp_val >= 3:
+                for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                    if mk in bank:
+                        bank[mk].zero_()
 
     def _load_bank_into_model_(lp_val: int) -> None:
         if lp_val not in pass_banks:
@@ -973,6 +970,7 @@ def main() -> None:
 
         step_loss_sum = 0.0
         step_kl_alpha = 1.0 if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_kl_alpha
+        step_hid_beta = 0.0 if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_hid_beta
         for ids, lbl, doc in local_batches:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 loss, n_valid = wrap(
@@ -983,7 +981,7 @@ def main() -> None:
                     distill_teacher_passes=step_tp,
                     distill_kl_alpha=step_kl_alpha,
                     distill_kl_temp=args.distill_kl_temp,
-                    distill_hid_beta=args.distill_hid_beta,
+                    distill_hid_beta=step_hid_beta,
                     teacher_model=t_wrap,
                 )
             # Global token-count loss normalization across all ranks & grad_accum microbatches
@@ -1006,16 +1004,14 @@ def main() -> None:
             for bk, bp in cur_bank.items():
                 if bp.requires_grad and rep_named[bk].grad is not None:
                     bp.grad = rep_named[bk].grad.detach().clone()
+            if args.lock_global_carry or args.clean_deep_passes:
+                for gk in ("g_h_core_att", "g_h_core_mlp", "g_h_msg_pool", "g_h_msg0", "g_h_msg0_pool"):
+                    if gk in cur_bank and cur_bank[gk].grad is not None and cur_bank[gk].grad.shape[0] >= 12:
+                        cur_bank[gk].grad[[5, 11]] = 0.0
             if args.clean_deep_passes and step_lp >= 3:
                 for mk in ("g_h_msg0", "g_h_msg0_pool"):
                     if mk in cur_bank and cur_bank[mk].grad is not None:
                         cur_bank[mk].grad.zero_()
-                if "g_h_core_att" in cur_bank and cur_bank["g_h_core_att"].grad is not None:
-                    cur_bank["g_h_core_att"].grad[[5, 11]] = 0.0
-                if "g_h_core_mlp" in cur_bank and cur_bank["g_h_core_mlp"].grad is not None:
-                    cur_bank["g_h_core_mlp"].grad[[5, 11]] = 0.0
-                if "g_h_msg_pool" in cur_bank and cur_bank["g_h_msg_pool"].grad is not None:
-                    cur_bank["g_h_msg_pool"].grad[[5, 11]] = 0.0
             eps_ps = [p for g in active_opt_extra.param_groups for p in g["params"] if p.grad is not None]
             if eps_ps:
                 torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)

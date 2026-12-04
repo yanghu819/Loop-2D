@@ -284,7 +284,9 @@ def main() -> None:
     ap.add_argument("--post-clarify-mult", type=int, default=10, help="Oversample multiplier on t=e0+1 post-clarification tool calls")
     ap.add_argument("--json-tool-mult", type=int, default=5, help="Oversample multiplier on standard json_tool=True turns")
     ap.add_argument("--abstention-tool-mult", type=int, default=1, help="Multiplier cap on json_tool=False clarification turns")
-    ap.add_argument("--pure-onpolicy", action="store_true", help="Exclude off-policy sft_openthoughts / sft_opencode traces to preserve 100% native Stock RL behavior")
+    ap.add_argument("--recall-mult", type=int, default=3, help="Oversample multiplier on ultralong_recall (512K MRCR)")
+    ap.add_argument("--coding-mult", type=int, default=4, help="Oversample multiplier on v5_coding_t4 (SWE-bench)")
+    ap.add_argument("--pure-onpolicy", action="store_true", help="Exclude off-policy sft_* teacher traces while keeping native Stock on-policy rollouts")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--threads", type=int, default=16)
     args = ap.parse_args()
@@ -328,7 +330,7 @@ def main() -> None:
                     continue
                 pil = str(r.get("pillar", "unknown"))
                 sub = str(r.get("source", r.get("source_mode", pil)))
-                if args.pure_onpolicy and any(tag in sub.lower() or tag in pil.lower() for tag in ("sft_", "openthoughts", "opencode")):
+                if args.pure_onpolicy and (pil.lower().startswith("sft_") or sub.lower().startswith("sft_") or "/sft_" in sub.lower()):
                     continue
                 if len(pre) + len(suf) > args.seq_len:
                     dropped_overlen[pil] += 1
@@ -471,13 +473,13 @@ def main() -> None:
             train_unique.extend(grp)
 
     pillar_mult_map = {
-        "ultralong_recall": 3,  # 16.5K-32.7K 8-12 needle verbatim recall (512K MRCR v2)
-        "v5_stem_t4": 2,        # 131K GPQA-Diamond STEM reasoning
-        "v5_coding_t4": 4,      # 4x oversampled SWE-bench / repository coding reasoning
-        "ultralong_graph": 1,   # 256K GraphWalks BFS traversal
-        "v5_longdoc_t4": 1,     # 16K-32.7K long-document synthesis
-        "procedural": 1,        # Multi-constraint procedural & verbatim recall
-        "t4_math": 1,           # Balanced Stock P=4 math rollouts (--max-math-docs)
+        "ultralong_recall": args.recall_mult,  # 16.5K-32.7K 8-12 needle verbatim recall (512K MRCR v2)
+        "v5_stem_t4": 2,                       # 131K GPQA-Diamond STEM reasoning
+        "v5_coding_t4": args.coding_mult,      # Oversampled SWE-bench / repository coding reasoning
+        "ultralong_graph": 2,                  # 256K GraphWalks BFS traversal
+        "v5_longdoc_t4": 1,                    # 16K-32.7K long-document synthesis
+        "procedural": 1,                       # Multi-constraint procedural & verbatim recall
+        "t4_math": 1,                          # Balanced Stock P=4 math rollouts (--max-math-docs)
     }
     tool_kind_mult_map = {
         "post_clarify_json": args.post_clarify_mult,

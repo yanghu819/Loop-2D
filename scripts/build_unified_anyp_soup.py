@@ -26,36 +26,37 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+ALL_SWA_LAYERS = {0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22}
 CORE_SWA_LAYERS = {6, 7, 8, 9, 10, 12, 13, 14, 15, 16}
-# attn_queries[i - 1] feeds Layer i -> Core SWA layers {6..10, 12..16} use indices {5..9, 11..15}
-CORE_SWA_ATTN_QUERY_IDX = {i - 1 for i in CORE_SWA_LAYERS}
-CORE_SWA_MLP_QUERY_IDX = set(CORE_SWA_LAYERS)
 # middle_cycle_cross_pass_* has shape (24, D) = view(12, 2, D); Global loc_idx {5, 11} -> rows {10, 11, 22, 23}
 GLOBAL_MC_ROWS = [10, 11, 22, 23]
 GLOBAL_CORE_LOC_IDX = [5, 11]
 
 
-def classify_core_swa_key(key: str) -> str | None:
+def classify_swa_key(key: str, all_swa: bool = False) -> str | None:
     """Return 'swa_attn', 'swa_ctrl', 'swa_q', or 'mc_q' if key should be blended; else None (100% Stock)."""
+    active_layers = ALL_SWA_LAYERS if all_swa else CORE_SWA_LAYERS
+    attn_q_idx = {i - 1 for i in active_layers if i >= 1}
+    mlp_q_idx = set(active_layers)
     if key in ("model.llm.middle_cycle_cross_pass_queries", "model.llm.middle_cycle_cross_pass_kv_queries"):
         return "mc_q"
     if key.startswith("model.llm.attn_res.attn_queries."):
         q_idx = int(key.rsplit(".", 1)[-1])
-        return "swa_q" if q_idx in CORE_SWA_ATTN_QUERY_IDX else None
+        return "swa_q" if q_idx in attn_q_idx else None
     if key.startswith("model.llm.attn_res.mlp_queries."):
         q_idx = int(key.rsplit(".", 1)[-1])
-        return "swa_q" if q_idx in CORE_SWA_MLP_QUERY_IDX else None
+        return "swa_q" if q_idx in mlp_q_idx else None
     if not key.startswith("model.llm.layers."):
         return None
     parts = key.split(".")
     lid = int(parts[3])
-    if lid not in CORE_SWA_LAYERS:
+    if lid not in active_layers:
         return None
     sub = parts[4]
     if sub == "controllers":
         return "swa_ctrl"
     if sub == "attn":
-        if any(skip in key for skip in ("sconv", "rel_logits_proj", "norm")):
+        if any(skip in key for skip in ("sconv", "rel_logits_proj", "norm", "l2_clip")):
             return None
         return "swa_attn"
     return None
@@ -65,6 +66,10 @@ def build_dedup_extra(
     w5_extra_path: Path,
     omni_extra_path: Path,
     w5_weight: float,
+    p1_scale: float,
+    p1_ws_scale: float,
+    p2_scale: float,
+    p2_ws_scale: float,
     p3_scale: float,
     p3_ws_scale: float,
     p4_scale: float,
@@ -76,6 +81,10 @@ def build_dedup_extra(
     bp_w5 = ex_w5.get("by_pass", {})
     st_w5_p2 = bp_w5.get("2", ex_w5.get("attnres_2d_state", ex_w5))
     st_w5_p1 = bp_w5.get("1", st_w5_p2)
+    st_w5_p3 = bp_w5.get("3", st_w5_p2)
+    st_w5_p4 = bp_w5.get("4", st_w5_p3)
+    w5_has_native_p3 = "3" in bp_w5
+    w5_has_native_p4 = "4" in bp_w5
 
     w_om = 1.0 - w5_weight
     lam_w5 = st_w5_p2["theta_lambda"].detach().float().cpu()
@@ -93,6 +102,9 @@ def build_dedup_extra(
         target_p: int,
         core_scale: float,
         ws_scale: float,
+        mp_scale: float = 1.0,
+        om_ca_damp: float = 1.0,
+        om_ws_damp: float = 1.0,
     ) -> dict[str, torch.Tensor]:
         wb = 1.0 - wa
         out: dict[str, torch.Tensor] = {
@@ -112,8 +124,14 @@ def build_dedup_extra(
             pad = t[:, -1:].expand(-1, cols - t.shape[1])
             return torch.cat([t, pad], dim=1).contiguous()
 
-        ca = core_scale * (wa * _adapt_cols(src_a["g_h_core_att"], target_p) + wb * _adapt_cols(src_b["g_h_core_att"], target_p))
-        cm = core_scale * (wa * _adapt_cols(src_a["g_h_core_mlp"], target_p) + wb * _adapt_cols(src_b["g_h_core_mlp"], target_p))
+        ca = core_scale * (
+            wa * _adapt_cols(src_a["g_h_core_att"], target_p)
+            + wb * om_ca_damp * _adapt_cols(src_b["g_h_core_att"], target_p)
+        )
+        cm = core_scale * (
+            wa * _adapt_cols(src_a["g_h_core_mlp"], target_p)
+            + wb * om_ca_damp * _adapt_cols(src_b["g_h_core_mlp"], target_p)
+        )
         ca[GLOBAL_CORE_LOC_IDX] = 0.0
         cm[GLOBAL_CORE_LOC_IDX] = 0.0
         out["g_h_core_att"] = ca.contiguous()
@@ -131,13 +149,21 @@ def build_dedup_extra(
                 pad = t[:, -1:, :].expand(-1, need_m - t.shape[1], -1)
                 return torch.cat([t, pad], dim=1).contiguous()
 
-            mp = core_scale * (wa * _adapt_mp(src_a["g_h_msg_pool"]) + wb * _adapt_mp(src_b["g_h_msg_pool"]))
+            # Preserve AttnRes cross-pass message selection sharpness (do NOT crush by core_scale!)
+            mp = mp_scale * (wa * _adapt_mp(src_a["g_h_msg_pool"]) + wb * _adapt_mp(src_b["g_h_msg_pool"]))
             mp[GLOBAL_CORE_LOC_IDX] = 0.0
             out["g_h_msg_pool"] = mp.contiguous()
 
         if ws_scale > 0.0 and "g_h_msg0" in src_a and "g_h_msg0" in src_b:
-            m0 = ws_scale * (wa * src_a["g_h_msg0"].detach().float().cpu() + wb * src_b["g_h_msg0"].detach().float().cpu())
-            m0p = ws_scale * (wa * src_a["g_h_msg0_pool"].detach().float().cpu() + wb * src_b["g_h_msg0_pool"].detach().float().cpu())
+            m0 = ws_scale * (
+                wa * src_a["g_h_msg0"].detach().float().cpu()
+                + wb * om_ws_damp * src_b["g_h_msg0"].detach().float().cpu()
+            )
+            # Preserve pass-0 warm-start AttnRes pool logits (do NOT crush by ws_scale!)
+            m0p = (
+                wa * src_a["g_h_msg0_pool"].detach().float().cpu()
+                + wb * src_b["g_h_msg0_pool"].detach().float().cpu()
+            )
             m0[GLOBAL_CORE_LOC_IDX] = 0.0
             m0p[GLOBAL_CORE_LOC_IDX] = 0.0
             out["g_h_msg0"] = m0.contiguous()
@@ -148,10 +174,20 @@ def build_dedup_extra(
         return out
 
     by_pass = {
-        "1": _clean_bank(st_w5_p1, st_om, w5_weight, target_p=1, core_scale=1.00, ws_scale=0.85),
-        "2": _clean_bank(st_w5_p2, st_om, w5_weight, target_p=2, core_scale=1.00, ws_scale=0.85),
-        "3": _clean_bank(st_w5_p2, st_om, w5_weight, target_p=3, core_scale=p3_scale, ws_scale=p3_ws_scale),
-        "4": _clean_bank(st_w5_p2, st_om, w5_weight, target_p=4, core_scale=p4_scale, ws_scale=p4_ws_scale),
+        "1": _clean_bank(st_w5_p1, st_om, w5_weight, target_p=1, core_scale=p1_scale, ws_scale=p1_ws_scale, mp_scale=1.00),
+        "2": _clean_bank(st_w5_p2, st_om, w5_weight, target_p=2, core_scale=p2_scale, ws_scale=p2_ws_scale, mp_scale=0.96),
+        "3": _clean_bank(
+            st_w5_p3, st_om, w5_weight, target_p=3,
+            core_scale=p3_scale, ws_scale=p3_ws_scale, mp_scale=1.00,
+            om_ca_damp=0.80 if w5_has_native_p3 else 1.0,
+            om_ws_damp=0.68 if w5_has_native_p3 else 1.0,
+        ),
+        "4": _clean_bank(
+            st_w5_p4, st_om, w5_weight, target_p=4,
+            core_scale=p4_scale, ws_scale=p4_ws_scale, mp_scale=0.96,
+            om_ca_damp=0.65 if w5_has_native_p4 else 1.0,
+            om_ws_damp=0.42 if w5_has_native_p4 else 1.0,
+        ),
     }
     top_state = dict(by_pass["3"])
     top_state["theta_lambda"] = shared_lam
@@ -176,27 +212,40 @@ def main() -> None:
     ap.add_argument("--w5-extra", type=Path, required=True)
     ap.add_argument("--omni-extra", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--alpha-attn", type=float, default=0.50, help="Scale vs Stock on Core SWA self_attn weights")
-    ap.add_argument("--alpha-q", type=float, default=0.50, help="Scale vs Stock on Core SWA AttnRes & message queries")
-    ap.add_argument("--alpha-ctrl", type=float, default=0.35, help="Scale vs Stock on Core SWA MessageGate controllers")
-    ap.add_argument("--w5-weight", type=float, default=0.65, help="Relative weight on Wave-5 vs Omni inside tangent vector")
-    ap.add_argument("--p3-scale", type=float, default=0.55)
-    ap.add_argument("--p3-ws-scale", type=float, default=0.45)
-    ap.add_argument("--p4-scale", type=float, default=0.30)
-    ap.add_argument("--p4-ws-scale", type=float, default=0.25)
+    ap.add_argument("--all-swa-layers", action="store_true", help="Blend all 20 SWA layers {0..4, 6..10, 12..16, 18..22} while keeping all 4 Global {5,11,17,23} 100% Stock")
+    ap.add_argument("--alpha-attn", type=float, default=0.80, help="Scale vs Stock on SWA self_attn weights")
+    ap.add_argument("--alpha-q", type=float, default=0.80, help="Scale vs Stock on SWA AttnRes & message queries")
+    ap.add_argument("--alpha-ctrl", type=float, default=0.65, help="Scale vs Stock on Core SWA MessageGate controllers")
+    ap.add_argument("--w5-weight", type=float, default=0.80, help="Relative weight on Wave-5 vs Omni inside tangent vector")
+    ap.add_argument("--p1-scale", type=float, default=1.00)
+    ap.add_argument("--p1-ws-scale", type=float, default=0.90)
+    ap.add_argument("--p2-scale", type=float, default=0.85)
+    ap.add_argument("--p2-ws-scale", type=float, default=0.78)
+    ap.add_argument("--p3-scale", type=float, default=0.92)
+    ap.add_argument("--p3-ws-scale", type=float, default=0.92)
+    ap.add_argument("--p4-scale", type=float, default=0.88)
+    ap.add_argument("--p4-ws-scale", type=float, default=0.88)
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     idx_stock_obj = json.loads((args.stock_dir / "model.safetensors.index.json").read_text())
     wmap_stock: dict[str, str] = idx_stock_obj["weight_map"]
-    wmap_omni: dict[str, str] = json.loads((args.omni_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    omni_is_dir = args.omni_dir.is_dir()
+    wmap_omni: dict[str, str] = (
+        json.loads((args.omni_dir / "model.safetensors.index.json").read_text())["weight_map"]
+        if omni_is_dir
+        else {}
+    )
+    omni_pt_tensors: dict[str, torch.Tensor] = (
+        {} if omni_is_dir else torch.load(args.omni_dir, map_location="cpu", weights_only=True)
+    )
 
     if args.w5_dump.is_dir():
         wmap_w5 = json.loads((args.w5_dump / "model.safetensors.index.json").read_text())["weight_map"]
         w5_tensors: dict[str, torch.Tensor] = {}
         by_sh_w5: dict[str, list[str]] = {}
         for k in wmap_stock:
-            if classify_core_swa_key(k) is not None:
+            if classify_swa_key(k, all_swa=args.all_swa_layers) is not None:
                 by_sh_w5.setdefault(wmap_w5[k], []).append(k)
         for sh, ks in by_sh_w5.items():
             with safe_open(str(args.w5_dump / sh), framework="pt", device="cpu") as fw:
@@ -214,7 +263,7 @@ def main() -> None:
     written_shards = 0
 
     for sh, ks in sorted(shards_to_keys.items()):
-        needs_mod = any(classify_core_swa_key(k) is not None for k in ks)
+        needs_mod = any(classify_swa_key(k, all_swa=args.all_swa_layers) is not None for k in ks)
         dst_sh = args.out_dir / sh
         if dst_sh.exists() or dst_sh.is_symlink():
             dst_sh.unlink()
@@ -225,20 +274,23 @@ def main() -> None:
             continue
 
         out_sd: dict[str, torch.Tensor] = {}
-        needed_omni_shards: dict[str, list[str]] = {}
-        for k in ks:
-            if classify_core_swa_key(k) is not None:
-                needed_omni_shards.setdefault(wmap_omni[k], []).append(k)
         omni_cache: dict[str, torch.Tensor] = {}
-        for osh, oks in needed_omni_shards.items():
-            with safe_open(str(args.omni_dir / osh), framework="pt", device="cpu") as fo:
-                for k in oks:
-                    omni_cache[k] = fo.get_tensor(k)
+        if omni_is_dir:
+            needed_omni_shards: dict[str, list[str]] = {}
+            for k in ks:
+                if classify_swa_key(k, all_swa=args.all_swa_layers) is not None:
+                    needed_omni_shards.setdefault(wmap_omni[k], []).append(k)
+            for osh, oks in needed_omni_shards.items():
+                with safe_open(str(args.omni_dir / osh), framework="pt", device="cpu") as fo:
+                    for k in oks:
+                        omni_cache[k] = fo.get_tensor(k)
+        else:
+            omni_cache = omni_pt_tensors
 
         with safe_open(str(args.stock_dir / sh), framework="pt", device="cpu") as fs:
             for k in ks:
                 ts = fs.get_tensor(k)
-                kind = classify_core_swa_key(k)
+                kind = classify_swa_key(k, all_swa=args.all_swa_layers)
                 if kind is None:
                     out_sd[k] = ts
                     blended_counts["stock_exact"] += 1
@@ -286,6 +338,10 @@ def main() -> None:
         w5_extra_path=args.w5_extra,
         omni_extra_path=args.omni_extra,
         w5_weight=args.w5_weight,
+        p1_scale=args.p1_scale,
+        p1_ws_scale=args.p1_ws_scale,
+        p2_scale=args.p2_scale,
+        p2_ws_scale=args.p2_ws_scale,
         p3_scale=args.p3_scale,
         p3_ws_scale=args.p3_ws_scale,
         p4_scale=args.p4_scale,
@@ -296,10 +352,15 @@ def main() -> None:
     extra_kb = extra_out.stat().st_size / 1024.0
 
     manifest = {
+        "all_swa_layers": args.all_swa_layers,
         "alpha_attn": args.alpha_attn,
         "alpha_q": args.alpha_q,
         "alpha_ctrl": args.alpha_ctrl,
         "w5_weight": args.w5_weight,
+        "p1_scale": args.p1_scale,
+        "p1_ws_scale": args.p1_ws_scale,
+        "p2_scale": args.p2_scale,
+        "p2_ws_scale": args.p2_ws_scale,
         "p3_scale": args.p3_scale,
         "p3_ws_scale": args.p3_ws_scale,
         "p4_scale": args.p4_scale,
