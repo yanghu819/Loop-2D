@@ -88,12 +88,6 @@ def main() -> None:
             ]:
                 rev[f"{hp}.{h_mg}.{h_s}"] = f"{op}.controllers.{o_mg}.{o_s}"
 
-    glob_fp32 = (
-        {f"model.llm.attn_res.attn_queries.{g - 1}" for g in (5, 11, 17, 23)}
-        | {f"model.llm.attn_res.mlp_queries.{g}" for g in (5, 11, 17, 23)}
-        | {"model.llm.attn_res.output_query"}
-    ) if args.restore_global_fp32 else set()
-
     args.out_dir.mkdir(parents=True, exist_ok=True)
     idx_obj = json.loads((args.base_bf16 / "model.safetensors.index.json").read_text())
     wmap = idx_obj["weight_map"]
@@ -101,17 +95,27 @@ def main() -> None:
     for k, sh in wmap.items():
         by_sh.setdefault(sh, []).append(k)
 
+    def _restore_frozen_fp32(t_nv: torch.Tensor, t_stk: torch.Tensor) -> torch.Tensor:
+        if not args.restore_global_fp32 or t_stk.dtype != torch.float32 or t_nv.shape != t_stk.shape:
+            return t_nv
+        nv_f = t_nv.float()
+        stk_f = t_stk.float()
+        nv_bf = t_nv.to(torch.bfloat16).float()
+        unchanged = (nv_f == stk_f) | ((nv_f == nv_bf) & (nv_bf == stk_f.to(torch.bfloat16).float()))
+        return torch.where(unchanged, stk_f, nv_f) if bool(unchanged.any()) else t_nv
+
     replaced = 0
     total_bytes = 0
     with safe_open(str(nv_sf), framework="pt", device="cpu") as fnv, safe_open(str(stk_sf), framework="pt", device="cpu") as fstk:
         nv_keys = set(fnv.keys())
-        mq_q = fnv.get_tensor("model.llm.middle_cycle_cross_pass_queries").view(12, 2, -1).float().clone()
-        mq_kv = fnv.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries").view(12, 2, -1).float().clone()
-        if args.restore_global_fp32:
-            stk_q = fstk.get_tensor("model.llm.middle_cycle_cross_pass_queries").view(12, 2, -1).float()
-            stk_kv = fstk.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries").view(12, 2, -1).float()
-            mq_q[[5, 11]] = stk_q[[5, 11]]
-            mq_kv[[5, 11]] = stk_kv[[5, 11]]
+        mq_q = _restore_frozen_fp32(
+            fnv.get_tensor("model.llm.middle_cycle_cross_pass_queries"),
+            fstk.get_tensor("model.llm.middle_cycle_cross_pass_queries"),
+        ).view(12, 2, -1).float().clone()
+        mq_kv = _restore_frozen_fp32(
+            fnv.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries"),
+            fstk.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries"),
+        ).view(12, 2, -1).float().clone()
         mq_full = torch.empty((12, 4, mq_q.shape[-1]), dtype=torch.float32)
         mq_full[:, [0, 3], :] = mq_q
         mq_full[:, [1, 2], :] = mq_kv
@@ -130,7 +134,7 @@ def main() -> None:
                         replaced += 1
                     elif hk in rev and rev[hk] in nv_keys:
                         ok = rev[hk]
-                        src_t = fstk.get_tensor(ok) if ok in glob_fp32 else fnv.get_tensor(ok)
+                        src_t = _restore_frozen_fp32(fnv.get_tensor(ok), fstk.get_tensor(ok))
                         if tuple(src_t.shape) != tuple(tb.shape):
                             if src_t.ndim == 2 and tuple(src_t.t().shape) == tuple(tb.shape):
                                 src_t = src_t.t()
