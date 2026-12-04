@@ -47,9 +47,10 @@ C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
 C_MUTED = "#475569"
 
-# Paired same-GPU (a1 GPU 0, 5-trial median) decode throughput from summary_samegpu_a1.json
+# Paired same-GPU (a1 GPU 0, 5-trial median) decode throughput from wave6_anyp_p{1..4}_pf2_samegpu.json
 B300_TPS_STOCK = {1: 383.18, 2: 356.61, 3: 256.43, 4: 200.43}
-B300_TPS_UNIFIED = {1: 365.27, 2: 304.07, 3: 225.22, 4: 179.06}
+B300_TPS_UNIFIED = {1: 372.18, 2: 337.11, 3: 242.28, 4: 189.72}
+B300_TPS_LEGACY_WS = {1: 365.27, 2: 304.07, 3: 225.22, 4: 179.06}
 
 SEALED_B300_STOCK_MATH = {
     1: (65.56, 74.71),
@@ -95,6 +96,7 @@ def _resolve_single_unified_math(
         [requested_prefix]
         if requested_prefix
         else [
+            "eval_b300_wave6_anyp",
             "eval_b300_unified_v7",
             "eval_b300_unified_v6",
             "eval_b300_wave6_zero_forget",
@@ -108,7 +110,7 @@ def _resolve_single_unified_math(
     for pref in candidates:
         pts: dict[int, tuple[float, float]] = {}
         for p in (1, 2, 3, 4):
-            for sfx in (f"{pref}_p{p}_comp", f"{pref}_p{p}_pf3_comp", f"{pref}_p{p}_pf4_comp"):
+            for sfx in (f"{pref}_p{p}_comp", f"{pref}_p{p}_pf2_comp", f"{pref}_p{p}_pf3_comp", f"{pref}_p{p}_pf4_comp"):
                 m = _load_math_summary(runs_dir, sfx)
                 if m is not None:
                     pts[p] = m
@@ -219,8 +221,13 @@ def generate_pareto_fig1(
         markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=4,
     )
 
+    tps_uni_map = (
+        B300_TPS_LEGACY_WS
+        if any(k in chosen_prefix for k in ("unified_v7", "unified_v6", "w5_agentic", "omni_elastic"))
+        else B300_TPS_UNIFIED
+    )
     uni_b300 = sorted(
-        [(B300_TPS_UNIFIED[p_i], unified_pts[p_i][0], unified_pts[p_i][1], p_i) for p_i in unified_pts],
+        [(tps_uni_map[p_i], unified_pts[p_i][0], unified_pts[p_i][1], p_i) for p_i in unified_pts],
         key=lambda t: t[0],
     )
     if uni_b300:
@@ -232,7 +239,7 @@ def generate_pareto_fig1(
         )
 
     # Collision-free normalized label placement for Panel B
-    xlo, xhi = 152.0, 436.0
+    xlo, xhi = 152.0, 448.0
     ylo, yhi = 61.5, 95.8
     xspan, yspan = xhi - xlo, yhi - ylo
     placed_boxes: list[tuple[float, float, float, float]] = []
@@ -251,10 +258,10 @@ def generate_pareto_fig1(
             b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
             pen = 0.0
             for p0, p1, p2, p3 in placed_boxes:
-                ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.035)
-                oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.035)
+                ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.045)
+                oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.045)
                 if ox > 0 and oy > 0:
-                    pen += 80000.0 * ox * oy
+                    pen += 500000.0 * ox * oy + 50000.0
             for px, py in all_pts_n:
                 if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
                     pen += 12000.0
@@ -274,14 +281,14 @@ def generate_pareto_fig1(
     placed_boxes.append((0.02, 0.03, 0.55, 0.30))
 
     st_cands = {
-        4: [(0.04, 0.14), (0.12, -0.14), (-0.04, -0.18)],
-        3: [(0.04, -0.15), (0.12, -0.14), (-0.06, -0.16)],
-        2: [(0.14, 0.03), (0.13, 0.12), (-0.12, -0.14)],
-        1: [(-0.12, -0.02), (0.04, 0.14), (-0.15, 0.08)],
+        4: [(-0.06, 0.16), (-0.08, 0.14), (-0.04, 0.18)],
+        3: [(0.06, -0.17), (0.09, -0.16), (0.04, -0.19)],
+        2: [(0.14, 0.11), (0.15, 0.04), (0.12, 0.16)],
+        1: [(0.145, 0.02), (0.15, 0.06), (-0.15, 0.04)],
     }
     for tps, aime_v, _, p_i in stock_b300:
         xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
-        tx, ty = _pick_b2(xn, yn, bw=0.22, bh=0.115, cands=st_cands[p_i])
+        tx, ty = _pick_b2(xn, yn, bw=0.21, bh=0.115, cands=st_cands[p_i])
         ax2.annotate(
             f"Stock P={p_i}\n({tps:.1f}, {aime_v:.2f}%)",
             xy=(tps, aime_v), xytext=(tx, ty),
@@ -290,14 +297,14 @@ def generate_pareto_fig1(
         )
 
     uni_cands = {
-        4: [(0.08, -0.24), (-0.02, -0.26), (0.16, 0.16)],
-        3: [(0.04, 0.16), (0.14, 0.15), (0.04, -0.17)],
-        2: [(0.08, 0.15), (-0.12, 0.15), (-0.16, -0.14)],
-        1: [(-0.20, -0.02), (-0.18, 0.10), (-0.22, -0.10)],
+        4: [(0.04, -0.25), (0.01, -0.27), (-0.02, -0.25)],
+        3: [(0.10, 0.23), (0.08, 0.24), (0.12, 0.22)],
+        2: [(0.06, 0.21), (0.03, 0.21), (0.09, 0.20)],
+        1: [(-0.14, -0.16), (-0.16, -0.15), (-0.13, -0.18)],
     }
     for tps, aime_v, pool_v, p_i in uni_b300:
         xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
-        tx, ty = _pick_b2(xn, yn, bw=0.35, bh=0.145, cands=uni_cands[p_i])
+        tx, ty = _pick_b2(xn, yn, bw=0.36, bh=0.150, cands=uni_cands[p_i])
         ax2.annotate(
             f"Unified 2D P={p_i}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pool)\n@ {tps:.1f} tok/s",
             xy=(tps, aime_v), xytext=(tx, ty),
@@ -306,13 +313,14 @@ def generate_pareto_fig1(
             arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.25, shrinkA=2, shrinkB=5), zorder=9,
         )
 
+    p2_vs_s3 = tps_uni_map[2] / B300_TPS_STOCK[3]
     ax2.text(
         166.0, 62.9,
         "Paired Same-GPU B300 Speed (a1 GPU 0, 5-Trial Median):\n"
-        "• Stock P=1..4: 383.2* / 356.6 / 256.4 / 200.4 tok/s\n"
-        "• Unified 2D P=1..4: 365.3 / 304.1 / 225.2 / 179.1 tok/s\n"
+        f"• Stock P=1..4: {B300_TPS_STOCK[1]:.1f}* / {B300_TPS_STOCK[2]:.1f} / {B300_TPS_STOCK[3]:.1f} / {B300_TPS_STOCK[4]:.1f} tok/s\n"
+        f"• Unified 2D P=1..4: {tps_uni_map[1]:.1f} / {tps_uni_map[2]:.1f} / {tps_uni_map[3]:.1f} / {tps_uni_map[4]:.1f} tok/s\n"
         "  (*Stock P=1: 383.2 pre-EOS; 358.4 post-EOS ignore_eos)\n"
-        "• Unified P=2 runs 1.19× faster than Stock P=3 (+0 B KV)",
+        f"• Unified P=2 runs {p2_vs_s3:.2f}× faster than Stock P=3 (+0 B KV)",
         ha="left", va="bottom", fontsize=8.0, color=C_TEXT,
         bbox=dict(boxstyle="round,pad=0.34", fc="#F8FAFC", ec="#CBD5E1", lw=1.0), zorder=7,
     )

@@ -52,9 +52,9 @@ C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
 C_MUTED = "#475569"
 
-# Paired same-GPU (a1 GPU 0, 5-trial median) decode tok/s from summary_samegpu_a1.json
+# Paired same-GPU (a1 GPU 0, 5-trial median) decode tok/s from wave6_anyp_p{1..4}_pf2_samegpu.json
 TPS_STOCK = {1: 383.18, 2: 356.61, 3: 256.43, 4: 200.43}
-TPS_UNIFIED = {1: 365.27, 2: 304.07, 3: 225.22, 4: 179.06}
+TPS_UNIFIED = {1: 372.18, 2: 337.11, 3: 242.28, 4: 189.72}
 
 # Unique problem counts per Miller (2024) problem-clustered SE (eliminates K-rollout pseudo-replication)
 SAMPLE_N = {
@@ -151,6 +151,10 @@ def resolve_single_unified_family(
 ) -> tuple[str, dict[int, dict[str, float]]]:
     """Load evaluations strictly belonging to ONE single unified Any-P checkpoint family."""
     families: list[tuple[str, dict[int, tuple[str, ...]]]] = [
+        (
+            "b300_wave6_anyp",
+            {p: (f"b300_wave6_anyp_p{p}_pf2",) for p in (1, 2, 3, 4)},
+        ),
         (
             "b300_unified_anyp_v7",
             {p: (f"b300_unified_v7_p{p}_pf3",) for p in (1, 2, 3, 4)},
