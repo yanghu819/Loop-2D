@@ -74,6 +74,7 @@ def build_dedup_extra(
     p3_ws_scale: float,
     p4_scale: float,
     p4_ws_scale: float,
+    p4_final_taper: float = 0.65,
 ) -> dict[str, Any]:
     ex_w5 = torch.load(w5_extra_path, map_location="cpu", weights_only=False)
     ex_om = torch.load(omni_extra_path, map_location="cpu", weights_only=False)
@@ -189,6 +190,9 @@ def build_dedup_extra(
             om_ws_damp=0.42 if w5_has_native_p4 else 1.0,
         ),
     }
+    if p4_final_taper != 1.0:
+        by_pass["4"]["g_h_core_att"][:, -1] *= p4_final_taper
+        by_pass["4"]["g_h_core_mlp"][:, -1] *= p4_final_taper
     top_state = dict(by_pass["3"])
     top_state["theta_lambda"] = shared_lam
     return {
@@ -223,8 +227,9 @@ def main() -> None:
     ap.add_argument("--p2-ws-scale", type=float, default=0.78)
     ap.add_argument("--p3-scale", type=float, default=0.92)
     ap.add_argument("--p3-ws-scale", type=float, default=0.92)
-    ap.add_argument("--p4-scale", type=float, default=0.88)
-    ap.add_argument("--p4-ws-scale", type=float, default=0.88)
+    ap.add_argument("--p4-scale", type=float, default=0.48)
+    ap.add_argument("--p4-ws-scale", type=float, default=0.45)
+    ap.add_argument("--p4-final-taper", type=float, default=0.65)
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -346,6 +351,7 @@ def main() -> None:
         p3_ws_scale=args.p3_ws_scale,
         p4_scale=args.p4_scale,
         p4_ws_scale=args.p4_ws_scale,
+        p4_final_taper=args.p4_final_taper,
     )
     extra_out = args.out_dir / "attnres_2d_extra.pt"
     torch.save(extra_payload, extra_out)
@@ -365,6 +371,7 @@ def main() -> None:
         "p3_ws_scale": args.p3_ws_scale,
         "p4_scale": args.p4_scale,
         "p4_ws_scale": args.p4_ws_scale,
+        "p4_final_taper": args.p4_final_taper,
         "blended_counts": blended_counts,
         "written_shards": written_shards,
         "symlinked_shards": symlinked_shards,

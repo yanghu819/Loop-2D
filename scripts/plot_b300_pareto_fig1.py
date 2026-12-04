@@ -154,13 +154,13 @@ def generate_pareto_fig1(
 
     ax1.errorbar(
         [x for x, _, _ in st_h200], [y for _, y, _ in st_h200],
-        yerr=[_se_pct(y, 720) for _, y, _ in st_h200],
+        yerr=[_se_pct(y, 90) for _, y, _ in st_h200],
         fmt="--o", color=C_STOCK, lw=2.2, ms=8.0, capsize=3.0, elinewidth=1.0,
         markerfacecolor="#FFFFFF", markeredgewidth=2.0, zorder=4,
     )
     ax1.errorbar(
         [x for x, _, _ in ou_h200], [y for _, y, _ in ou_h200],
-        yerr=[_se_pct(y, 720) for _, y, _ in ou_h200],
+        yerr=[_se_pct(y, 90) for _, y, _ in ou_h200],
         fmt="-o", color=C_BLUE, lw=3.0, ms=9.0, capsize=3.2, elinewidth=1.1,
         markerfacecolor=C_BLUE, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=6,
     )
@@ -214,7 +214,7 @@ def generate_pareto_fig1(
 
     ax2.errorbar(
         [t[0] for t in stock_b300], [t[1] for t in stock_b300],
-        yerr=[_se_pct(t[1], 720) for t in stock_b300],
+        yerr=[_se_pct(t[1], 90) for t in stock_b300],
         fmt="--o", color=C_STOCK, lw=2.4, ms=8.5, capsize=3.0, elinewidth=1.0,
         markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=4,
     )
@@ -226,7 +226,7 @@ def generate_pareto_fig1(
     if uni_b300:
         ax2.errorbar(
             [t[0] for t in uni_b300], [t[1] for t in uni_b300],
-            yerr=[_se_pct(t[1], 720) for t in uni_b300],
+            yerr=[_se_pct(t[1], 90) for t in uni_b300],
             fmt="-s", color=C_GREEN, lw=3.0, ms=9.2, capsize=3.2, elinewidth=1.1,
             markerfacecolor=C_GREEN, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=7,
         )

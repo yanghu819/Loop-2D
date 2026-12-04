@@ -481,8 +481,10 @@ def main() -> None:
     )
     p.add_argument("--per-pass-scalars", action="store_true", help="Maintain dedicated <15 KB 2D scalar banks per loop budget P in attnres_2d_extra.pt['by_pass']")
     p.add_argument("--clean-deep-passes", action="store_true", help="For P >= 3 in --per-pass-scalars, lock g_h_msg0=0 and Global {5,11} carry=0")
-    p.add_argument("--freeze-prelude-postlude", action="store_true", help="Freeze Prelude [0, loop_start) and Postlude [loop_end, L) plus all sconv & layernorms so ONLY Core SWA adapts")
-    p.add_argument("--deep-pass-pure-kl", action="store_true", help="Use pure on-policy teacher KL (distill_kl_alpha=1.0) on step_lp >= 3 steps to eliminate deep-loop SFT forgetting")
+    p.add_argument("--freeze-prelude-postlude", action="store_true", help="Freeze Prelude [0, loop_start) and Postlude [loop_end, L) self_attn plus all sconv & layernorms while keeping SWA AttnRes queries trainable")
+    p.add_argument("--deep-pass-pure-kl", action="store_true", help="Override distill_kl_alpha and zero distill_hid_beta on step_lp >= 3 steps to eliminate deep-loop SFT forgetting")
+    p.add_argument("--deep-pass-kl-alpha", type=float, default=0.65, help="Teacher KL weight on step_lp >= 3 when --deep-pass-pure-kl is set")
+    p.add_argument("--deep-ws-clamp", type=str, default="0.40,0.22", help="Comma-separated max abs g_h_msg0 clamp for P=3,P=4 under --clean-deep-passes (set '0,0' to hard-zero)")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -778,7 +780,11 @@ def main() -> None:
                     )
             elif args.freeze_prelude_postlude and cname.startswith("model.layers."):
                 lid_pp = int(cname.split(".")[2])
-                if lid_pp < wrap.m.loop_start or lid_pp >= wrap.m.loop_end or lid_pp in global_lids:
+                if lid_pp in global_lids:
+                    param.requires_grad_(False)
+                elif (lid_pp < wrap.m.loop_start or lid_pp >= wrap.m.loop_end) and not any(
+                    q_sub in cname for q_sub in (".attention_input.query", ".mlp_input.query")
+                ):
                     param.requires_grad_(False)
                 elif any(s in cname for s in ("layernorm", "convolution", "sconv", "rel_logits_proj")):
                     param.requires_grad_(False)
@@ -840,6 +846,8 @@ def main() -> None:
     pass_banks: dict[int, dict[str, nn.Parameter]] = {}
     opt_extra_by_p: dict[int, torch.optim.AdamW] = {}
 
+    ws_clamps = [float(x) for x in args.deep_ws_clamp.split(",") if x.strip()] if args.deep_ws_clamp.strip() else [0.0, 0.0]
+
     def _mask_deep_bank_(bank: dict[str, nn.Parameter], lp_val: int) -> None:
         with torch.no_grad():
             if args.lock_global_carry or args.clean_deep_passes:
@@ -847,9 +855,13 @@ def main() -> None:
                     if gk in bank and bank[gk].shape[0] >= 12:
                         bank[gk][[5, 11]] = 0.0
             if args.clean_deep_passes and lp_val >= 3:
-                for mk in ("g_h_msg0", "g_h_msg0_pool"):
-                    if mk in bank:
-                        bank[mk].zero_()
+                c_lim = ws_clamps[min(lp_val - 3, len(ws_clamps) - 1)] if ws_clamps else 0.0
+                if c_lim <= 0.0:
+                    for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                        if mk in bank:
+                            bank[mk].zero_()
+                elif "g_h_msg0" in bank:
+                    bank["g_h_msg0"].clamp_(-c_lim, c_lim)
 
     def _load_bank_into_model_(lp_val: int) -> None:
         if lp_val not in pass_banks:
@@ -969,7 +981,7 @@ def main() -> None:
         global_n_valid = max(1, int(tok_vec.item()))
 
         step_loss_sum = 0.0
-        step_kl_alpha = 1.0 if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_kl_alpha
+        step_kl_alpha = args.deep_pass_kl_alpha if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_kl_alpha
         step_hid_beta = 0.0 if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_hid_beta
         for ids, lbl, doc in local_batches:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
@@ -1009,9 +1021,11 @@ def main() -> None:
                     if gk in cur_bank and cur_bank[gk].grad is not None and cur_bank[gk].grad.shape[0] >= 12:
                         cur_bank[gk].grad[[5, 11]] = 0.0
             if args.clean_deep_passes and step_lp >= 3:
-                for mk in ("g_h_msg0", "g_h_msg0_pool"):
-                    if mk in cur_bank and cur_bank[mk].grad is not None:
-                        cur_bank[mk].grad.zero_()
+                c_lim_g = ws_clamps[min(step_lp - 3, len(ws_clamps) - 1)] if ws_clamps else 0.0
+                if c_lim_g <= 0.0:
+                    for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                        if mk in cur_bank and cur_bank[mk].grad is not None:
+                            cur_bank[mk].grad.zero_()
             eps_ps = [p for g in active_opt_extra.param_groups for p in g["params"] if p.grad is not None]
             if eps_ps:
                 torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)

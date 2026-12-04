@@ -170,7 +170,7 @@ def generate_elastic_fig3(
 
     st_math = [SEALED_B300_STOCK_MATH[p][1] for p in x_ticks]
     ax1.errorbar(
-        x_ticks, st_math, yerr=[_se_pct(v, 1040) for v in st_math],
+        x_ticks, st_math, yerr=[_se_pct(v, 130) for v in st_math],
         fmt="--o", color=C_STOCK, lw=2.4, ms=8.5, capsize=3.0, elinewidth=1.0,
         markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=4,
     )
@@ -180,7 +180,7 @@ def generate_elastic_fig3(
         ps_m = sorted(math_pts)
         ym = [math_pts[p][1] for p in ps_m]
         ax1.errorbar(
-            ps_m, ym, yerr=[_se_pct(v, 1040) for v in ym],
+            ps_m, ym, yerr=[_se_pct(v, 130) for v in ym],
             fmt="-s", color=C_ELASTIC, lw=3.0, ms=9.0, capsize=3.2, elinewidth=1.1,
             markerfacecolor=C_ELASTIC, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=7,
         )
@@ -221,14 +221,19 @@ def generate_elastic_fig3(
     suite_label_map = {"bfcl": "BFCL v4", "tau2": "τ²-bench", "swebench": "SWE-bench"}
     # Keep identical suite set across Stock and Unified 2D for apples-to-apples comparison!
     matched_suites = [s for s in avail_suites if all(s in ag_by_p.get(p, {}) for p in ag_by_p)] or ["bfcl"]
-    eff_n = sum({"bfcl": 800, "tau2": 278, "swebench": 155}[s] for s in matched_suites)
+    suite_n_map = {"bfcl": 800, "tau2": 278, "swebench": 155}
     suite_desc = " + ".join(suite_label_map[s] for s in matched_suites)
+
+    def _macro_se_pct(per_suite_vals: list[tuple[str, float]]) -> float:
+        m = max(1, len(per_suite_vals))
+        return math.sqrt(sum(_se_pct(val, suite_n_map[s]) ** 2 for s, val in per_suite_vals)) / float(m)
 
     st_ag_map = {"bfcl": st_bfcl, "tau2": st_tau2, "swebench": st_swe}
     st_ag_vals = [sum(st_ag_map[s][p] for s in matched_suites) / len(matched_suites) for p in x_ticks]
+    st_ag_ses = [_macro_se_pct([(s, st_ag_map[s][p]) for s in matched_suites]) for p in x_ticks]
 
     ax2.errorbar(
-        x_ticks, st_ag_vals, yerr=[_se_pct(v, eff_n) for v in st_ag_vals],
+        x_ticks, st_ag_vals, yerr=st_ag_ses,
         fmt="--o", color=C_STOCK, lw=2.4, ms=8.5, capsize=3.0, elinewidth=1.0,
         markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=4,
     )
@@ -247,8 +252,9 @@ def generate_elastic_fig3(
     ou_ag_labels: list[tuple[float, float, str, str, str, str]] = []
     if ps_ag:
         y_ag = [sum(ag_by_p[p][s] for s in matched_suites) / len(matched_suites) for p in ps_ag]
+        se_ag = [_macro_se_pct([(s, ag_by_p[p][s]) for s in matched_suites]) for p in ps_ag]
         ax2.errorbar(
-            ps_ag, y_ag, yerr=[_se_pct(v, eff_n) for v in y_ag],
+            ps_ag, y_ag, yerr=se_ag,
             fmt="-s", color=C_AGENT, lw=3.0, ms=9.0, capsize=3.2, elinewidth=1.1,
             markerfacecolor=C_AGENT, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=7,
         )
