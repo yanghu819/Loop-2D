@@ -219,7 +219,7 @@ def generate_fig2(
         ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 91.5)),
         ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
         ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 104.5)),
-        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (31.0, 56.5)),
+        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (30.0, 58.5)),
         ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 98.5)),
         ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 89.5)),
     ]
@@ -268,13 +268,13 @@ def generate_fig2(
                 b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
                 pen = 0.0
                 for p0, p1, p2, p3 in placed_boxes:
-                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.045)
-                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.045)
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.048)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.048)
                     if ox > 0 and oy > 0:
-                        pen += 60000.0 * ox * oy
+                        pen += 600000.0 * ox * oy + 50000.0
                 for px, py in all_pts_norm:
-                    if (b0 - 0.035) <= px <= (b2 + 0.035) and (b1 - 0.048) <= py <= (b3 + 0.048):
-                        pen += 9000.0
+                    if (b0 - 0.038) <= px <= (b2 + 0.038) and (b1 - 0.095) <= py <= (b3 + 0.095):
+                        pen += 14000.0
                 for sx1, sy1, sx2, sy2 in segs_norm:
                     for t_s in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                         qx = sx1 + t_s * (sx2 - sx1)
@@ -296,14 +296,14 @@ def generate_fig2(
             markerfacecolor="#FFFFFF", markeredgewidth=1.9, zorder=4,
         )
         stock_cands = {
-            4: [(0.05, -0.18), (0.04, 0.17), (-0.08, -0.18), (0.16, -0.16)],
-            3: [(0.04, -0.18), (0.04, 0.17), (0.15, -0.16), (-0.12, 0.17)],
-            2: [(0.13, 0.04), (0.11, 0.17), (-0.14, -0.17), (-0.16, 0.16)],
-            1: [(0.158, 0.03), (0.08, 0.17)],
+            4: [(0.08, -0.19), (0.04, 0.18), (-0.02, -0.22)],
+            3: [(0.06, 0.18), (0.11, -0.20), (-0.10, -0.20)],
+            2: [(0.13, 0.14), (0.14, 0.04), (-0.14, -0.18)],
+            1: [(0.158, 0.03), (0.08, 0.18)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-            tx, ty = _pick_box(xn, yn, bw=0.235, bh=0.14, cands=stock_cands[p_i])
+            tx, ty = _pick_box(xn, yn, bw=0.165, bh=0.155, cands=stock_cands[p_i])
             ax.annotate(
                 f"Stock P={p_i}\n{y_v:.1f}%",
                 xy=(x_v, y_v), xytext=(tx, ty),
@@ -321,13 +321,13 @@ def generate_fig2(
                 markerfacecolor=C_OURS, markeredgecolor="#FFFFFF", markeredgewidth=1.1, zorder=7,
             )
             ours_cands = [
-                (0.00, 0.18), (-0.13, 0.17), (0.13, 0.17), (-0.13, -0.18),
-                (0.00, -0.19), (0.13, -0.18), (-0.06, 0.24), (-0.17, -0.24),
-                (-0.18, 0.04), (0.16, 0.04),
+                (0.00, 0.19), (-0.13, 0.18), (0.00, -0.22), (-0.11, -0.22),
+                (0.13, 0.18), (-0.02, -0.29), (-0.13, 0.25), (0.09, 0.24),
+                (0.08, -0.23), (-0.16, -0.18),
             ]
             for x_v, y_v, p_i in ours_pts:
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                tx, ty = _pick_box(xn, yn, bw=0.235, bh=0.135, cands=ours_cands)
+                tx, ty = _pick_box(xn, yn, bw=0.160, bh=0.155, cands=ours_cands)
                 ax.annotate(
                     f"2D P={p_i}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),
