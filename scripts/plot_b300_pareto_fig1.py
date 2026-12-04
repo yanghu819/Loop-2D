@@ -233,8 +233,8 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
                     best_c = c
         return best_c
 
-    p3_dir = _pick_dir(["eval_b300_p3_mrcr_pure_global_comp", "eval_b300_elastic_p3_pf4_comp", "eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2"])
-    p2_dir = _pick_dir(["eval_b300_p2_mrcr_pure_global_comp", "eval_b300_p2_mrcr_math_sota_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2"])
+    p3_dir = _pick_dir(["eval_b300_omni_p3_comp", "eval_b300_p3_mrcr_pure_global_comp", "eval_b300_elastic_p3_pf4_comp", "eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2"])
+    p2_dir = _pick_dir(["eval_b300_omni_p2_comp", "eval_b300_p2_mrcr_pure_global_comp", "eval_b300_p2_mrcr_math_sota_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2"])
     p1_dir = _pick_dir(["eval_b300_p1_frontier_s4_pf4_comp", "eval_b300_p1_frontier_s3_pf4_comp", "eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2"])
     flagship_candidates = [
         (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
