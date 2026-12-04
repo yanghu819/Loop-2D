@@ -799,20 +799,24 @@ def main() -> None:
                     param.requires_grad_(False)
 
     replicated_params: list[nn.Parameter] = []
-    base_decay, base_nodecay, gate_router_p, attnres_q_p, lambda_p, scalar_p = [], [], [], [], [], []
+    base_decay, base_nodecay, gate_router_p, attnres_q_p, attnres_q_rep_p, lambda_p, scalar_p = [], [], [], [], [], [], []
     attnres_q_sub = ("attention_input.query", "mlp_input.query", "final_input.query", "message_input.query")
     for raw_name, param in wrap.named_parameters():
         if not param.requires_grad:
             continue
         name = wrapped_to_clean_key(raw_name)
-        if (name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES) or param in extra_params):
+        is_rep = bool(name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES) or param in extra_params)
+        if is_rep:
             replicated_params.append(param)
         if name.startswith("g_h_"):
             scalar_p.append(param)
         elif name == "theta_lambda":
             lambda_p.append(param)
         elif args.lr_attnres_q > 0.0 and any(s in name for s in attnres_q_sub):
-            attnres_q_p.append(param)
+            if is_rep:
+                attnres_q_rep_p.append(param)
+            else:
+                attnres_q_p.append(param)
         elif args.lr_gate_router > 0.0 and ("_message_gate." in name or ".mlp.gate.weight" in name):
             gate_router_p.append(param)
         elif param.ndim >= 2 and "norm" not in name and "embed" not in name:
@@ -829,6 +833,9 @@ def main() -> None:
         adam_base_groups.append({"params": gate_router_p, "lr": args.lr_gate_router, "weight_decay": 0.01, "kind": "gate_router"})
     if attnres_q_p:
         adam_base_groups.append({"params": attnres_q_p, "lr": args.lr_attnres_q, "weight_decay": 0.0, "kind": "attnres_q"})
+    adam_base_rep_groups = []
+    if attnres_q_rep_p:
+        adam_base_rep_groups.append({"params": attnres_q_rep_p, "lr": args.lr_attnres_q, "weight_decay": 0.0, "kind": "attnres_q"})
     adam_extra_groups = []
     if lambda_p:
         adam_extra_groups.append({"params": lambda_p, "lr": args.lr_lambda, "weight_decay": 0.0, "kind": "lambda"})
@@ -837,6 +844,7 @@ def main() -> None:
 
     use_fused_adam = bool(os.environ.get("RBA_FUSED_ADAMW", "1").strip() != "0")
     opt_base = torch.optim.AdamW(adam_base_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if adam_base_groups else None
+    opt_base_rep = torch.optim.AdamW(adam_base_rep_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if adam_base_rep_groups else None
     opt_extra = torch.optim.AdamW(adam_extra_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if (adam_extra_groups and not args.per_pass_scalars) else None
 
     rep_named: dict[str, nn.Parameter] = {
@@ -957,6 +965,9 @@ def main() -> None:
                     else (args.lr_gate_router if g["kind"] == "gate_router" else args.lr_base)
                 )
                 g["lr"] = 0.0 if freeze_base else (blr * mult)
+        if opt_base_rep is not None:
+            for g in opt_base_rep.param_groups:
+                g["lr"] = 0.0 if freeze_base else (args.lr_attnres_q * mult)
         active_opt_extra = opt_extra_by_p.get(step_lp) if pass_banks else opt_extra
         if pass_banks:
             _load_bank_into_model_(step_lp)
@@ -967,6 +978,8 @@ def main() -> None:
 
         if opt_base is not None:
             opt_base.zero_grad(set_to_none=True)
+        if opt_base_rep is not None:
+            opt_base_rep.zero_grad(set_to_none=True)
         if active_opt_extra is not None:
             active_opt_extra.zero_grad(set_to_none=True)
         for rp in replicated_params:
@@ -1049,13 +1062,26 @@ def main() -> None:
             if eps_ps:
                 torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)
             opt_extra.step()
-        if opt_base is not None and not freeze_base:
-            base_ps = [p for g in opt_base.param_groups for p in g["params"] if p.grad is not None]
-            gnorm = float(torch.nn.utils.clip_grad_norm_(base_ps, 1.0).item()) if base_ps else 0.0
-            opt_base.step()
+        if (opt_base is not None or opt_base_rep is not None) and not freeze_base:
+            gn_sq = 0.0
+            if opt_base is not None:
+                base_ps = [p for g in opt_base.param_groups for p in g["params"] if p.grad is not None]
+                if base_ps:
+                    gn_dt = float(torch.nn.utils.clip_grad_norm_(base_ps, 1.0).item())
+                    gn_sq += gn_dt * gn_dt
+                opt_base.step()
+            if opt_base_rep is not None:
+                rep_ps = [p for g in opt_base_rep.param_groups for p in g["params"] if p.grad is not None]
+                if rep_ps:
+                    gn_rp = float(torch.nn.utils.clip_grad_norm_(rep_ps, 1.0).item())
+                    gn_sq += gn_rp * gn_rp
+                opt_base_rep.step()
+            gnorm = math.sqrt(gn_sq)
         else:
             if opt_base is not None:
                 opt_base.zero_grad(set_to_none=True)
+            if opt_base_rep is not None:
+                opt_base_rep.zero_grad(set_to_none=True)
             gnorm = 0.0
 
         dt = time.perf_counter() - t0
