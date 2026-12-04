@@ -214,9 +214,9 @@ def generate_fig2(
         ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 91.5)),
         ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
         ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 104.5)),
-        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (31.0, 54.5)),
+        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (31.0, 56.5)),
         ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 94.5)),
-        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 84.5)),
+        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 89.5)),
     ]
 
     fig, axes = plt.subplots(2, 3, figsize=(17.4, 9.8))
@@ -245,7 +245,7 @@ def generate_fig2(
             key=lambda t: t[0],
         )
 
-        xlo, xhi = 154.0, 456.0
+        xlo, xhi = 154.0, 476.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
         all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st + ours_pts]
@@ -294,7 +294,7 @@ def generate_fig2(
             4: [(0.05, -0.18), (0.04, 0.17), (-0.08, -0.18), (0.16, -0.16)],
             3: [(0.04, -0.18), (0.04, 0.17), (0.15, -0.16), (-0.12, 0.17)],
             2: [(0.13, 0.04), (0.11, 0.17), (-0.14, -0.17), (-0.16, 0.16)],
-            1: [(0.11, 0.02), (0.08, 0.15), (-0.15, -0.02), (0.05, -0.16)],
+            1: [(0.158, 0.03), (0.08, 0.17)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
