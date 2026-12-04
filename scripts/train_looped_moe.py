@@ -798,14 +798,18 @@ def main() -> None:
                 ):
                     param.requires_grad_(False)
 
+    from torch.distributed.tensor import DTensor
+
     replicated_params: list[nn.Parameter] = []
-    base_decay, base_nodecay, gate_router_p, attnres_q_p, attnres_q_rep_p, lambda_p, scalar_p = [], [], [], [], [], [], []
+    base_decay, base_nodecay, gate_router_p, attnres_q_p, base_rep_decay, base_rep_nodecay, attnres_q_rep_p, lambda_p, scalar_p = (
+        [], [], [], [], [], [], [], [], []
+    )
     attnres_q_sub = ("attention_input.query", "mlp_input.query", "final_input.query", "message_input.query")
     for raw_name, param in wrap.named_parameters():
         if not param.requires_grad:
             continue
         name = wrapped_to_clean_key(raw_name)
-        is_rep = bool(name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES) or param in extra_params)
+        is_rep = not isinstance(param, DTensor)
         if is_rep:
             replicated_params.append(param)
         if name.startswith("g_h_"):
@@ -818,11 +822,20 @@ def main() -> None:
             else:
                 attnres_q_p.append(param)
         elif args.lr_gate_router > 0.0 and ("_message_gate." in name or ".mlp.gate.weight" in name):
-            gate_router_p.append(param)
+            if is_rep:
+                base_rep_decay.append(param)
+            else:
+                gate_router_p.append(param)
         elif param.ndim >= 2 and "norm" not in name and "embed" not in name:
-            base_decay.append(param)
+            if is_rep:
+                base_rep_decay.append(param)
+            else:
+                base_decay.append(param)
         else:
-            base_nodecay.append(param)
+            if is_rep:
+                base_rep_nodecay.append(param)
+            else:
+                base_nodecay.append(param)
 
     adam_base_groups = []
     if base_decay:
@@ -834,6 +847,10 @@ def main() -> None:
     if attnres_q_p:
         adam_base_groups.append({"params": attnres_q_p, "lr": args.lr_attnres_q, "weight_decay": 0.0, "kind": "attnres_q"})
     adam_base_rep_groups = []
+    if base_rep_decay:
+        adam_base_rep_groups.append({"params": base_rep_decay, "lr": args.lr_base, "weight_decay": 0.01, "kind": "base"})
+    if base_rep_nodecay:
+        adam_base_rep_groups.append({"params": base_rep_nodecay, "lr": args.lr_base, "weight_decay": 0.0, "kind": "base"})
     if attnres_q_rep_p:
         adam_base_rep_groups.append({"params": attnres_q_rep_p, "lr": args.lr_attnres_q, "weight_decay": 0.0, "kind": "attnres_q"})
     adam_extra_groups = []
@@ -967,7 +984,8 @@ def main() -> None:
                 g["lr"] = 0.0 if freeze_base else (blr * mult)
         if opt_base_rep is not None:
             for g in opt_base_rep.param_groups:
-                g["lr"] = 0.0 if freeze_base else (args.lr_attnres_q * mult)
+                blr_r = args.lr_attnres_q if g["kind"] == "attnres_q" else args.lr_base
+                g["lr"] = 0.0 if freeze_base else (blr_r * mult)
         active_opt_extra = opt_extra_by_p.get(step_lp) if pass_banks else opt_extra
         if pass_banks:
             _load_bank_into_model_(step_lp)
