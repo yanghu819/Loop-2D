@@ -547,11 +547,21 @@ def register_vllm_plugin() -> bool:
     def _init_min_buffers(self: Any, extra_path: Path) -> None:
         global _ACTIVE_STATUS
         payload = torch.load(extra_path, map_location="cpu", weights_only=False)
-        st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
+        num_passes = int(self.config.num_loop_passes)
+        by_pass = payload.get("by_pass") if isinstance(payload, dict) else None
+        if isinstance(by_pass, dict) and str(num_passes) in by_pass:
+            st = dict(by_pass[str(num_passes)])
+            if "theta_lambda" not in st:
+                shared_lam = payload.get("theta_lambda")
+                if shared_lam is None and isinstance(payload.get("attnres_2d_state"), dict):
+                    shared_lam = payload["attnres_2d_state"].get("theta_lambda")
+                if shared_lam is not None:
+                    st["theta_lambda"] = shared_lam
+        else:
+            st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
         if str(payload.get("mode", "")) == "std" or not st or "g_h_core_att" not in st:
             self._loop2d_enabled = False
             return
-        num_passes = int(self.config.num_loop_passes)
         core = self.loop_core
         d = int(self.hidden_size)
         dev = self.middle_cycle_cross_pass_queries.device

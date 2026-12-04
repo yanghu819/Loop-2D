@@ -1172,7 +1172,13 @@ def register_vllm_plugin() -> bool:
         num_passes = int(self.config.num_loop_passes)
         by_pass = payload.get("by_pass") if isinstance(payload, dict) else None
         if isinstance(by_pass, dict) and str(num_passes) in by_pass:
-            raw_st = by_pass[str(num_passes)]
+            raw_st = dict(by_pass[str(num_passes)])
+            if "theta_lambda" not in raw_st:
+                shared_lam = payload.get("theta_lambda")
+                if shared_lam is None and isinstance(payload.get("attnres_2d_state"), dict):
+                    shared_lam = payload["attnres_2d_state"].get("theta_lambda")
+                if shared_lam is not None:
+                    raw_st["theta_lambda"] = shared_lam
         else:
             raw_st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
         mode = str(payload.get("mode", "attnres_2d"))

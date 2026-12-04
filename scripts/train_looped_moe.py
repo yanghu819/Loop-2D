@@ -312,7 +312,17 @@ def save_fsdp_bf16_checkpoint(
             "attnres_2d_state": extra_state,
         }
         if by_pass_states is not None:
-            payload_out["by_pass"] = by_pass_states
+            top_lam = extra_state.get("theta_lambda")
+            dedup_bp: dict[str, dict[str, torch.Tensor]] = {}
+            for bp_k, bp_d in by_pass_states.items():
+                d_copy = dict(bp_d)
+                if "theta_lambda" in d_copy:
+                    if top_lam is not None and d_copy["theta_lambda"].shape == top_lam.shape and torch.allclose(d_copy["theta_lambda"].float(), top_lam.float(), atol=1e-6):
+                        d_copy.pop("theta_lambda")
+                    else:
+                        d_copy["theta_lambda"] = d_copy["theta_lambda"].to(torch.bfloat16).contiguous()
+                dedup_bp[bp_k] = d_copy
+            payload_out["by_pass"] = dedup_bp
         torch.save(payload_out, ckpt_dir / "attnres_2d_extra.pt")
         idx_src = src_ckpt_dir / "model.safetensors.index.json"
         if idx_src.exists():
@@ -379,6 +389,7 @@ def save_fsdp_bf16_checkpoint(
         (ckpt_dir / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": tot_b}, "weight_map": wmap}, indent=2)
         )
+        top_extra_exported = wrap.m.export_extra_state_dict(extra_state)
         payload_out_full: dict[str, Any] = {
             "mode": wrap.m.mode,
             "loop_num_passes": wrap.m.loop_passes,
@@ -388,10 +399,20 @@ def save_fsdp_bf16_checkpoint(
             "const_lambda": wrap.m.const_lambda,
             "trainable_added_params": wrap.m.count_added_params(),
             "step": step,
-            "attnres_2d_state": wrap.m.export_extra_state_dict(extra_state),
+            "attnres_2d_state": top_extra_exported,
         }
         if by_pass_states is not None:
-            payload_out_full["by_pass"] = by_pass_states
+            top_lam_f = top_extra_exported.get("theta_lambda")
+            dedup_bp_f: dict[str, dict[str, torch.Tensor]] = {}
+            for bp_k, bp_d in by_pass_states.items():
+                d_copy = dict(bp_d)
+                if "theta_lambda" in d_copy:
+                    if top_lam_f is not None and d_copy["theta_lambda"].shape == top_lam_f.shape and torch.allclose(d_copy["theta_lambda"].float(), top_lam_f.float(), atol=1e-6):
+                        d_copy.pop("theta_lambda")
+                    else:
+                        d_copy["theta_lambda"] = d_copy["theta_lambda"].to(torch.bfloat16).contiguous()
+                dedup_bp_f[bp_k] = d_copy
+            payload_out_full["by_pass"] = dedup_bp_f
         torch.save(payload_out_full, ckpt_dir / "attnres_2d_extra.pt")
         for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json"]:
             src_f, dst_f = src_ckpt_dir / fn, ckpt_dir / fn
@@ -459,7 +480,9 @@ def main() -> None:
         help="Optional comma-separated teacher loop depths per step matching --elastic-passes, e.g. '3,3,3,4,3'",
     )
     p.add_argument("--per-pass-scalars", action="store_true", help="Maintain dedicated <15 KB 2D scalar banks per loop budget P in attnres_2d_extra.pt['by_pass']")
-    p.add_argument("--clean-deep-passes", action="store_true", help="For P >= 3 in --per-pass-scalars, lock g_h_msg0=0 and pre-Global L10/Global {4,5,11} carry=0")
+    p.add_argument("--clean-deep-passes", action="store_true", help="For P >= 3 in --per-pass-scalars, lock g_h_msg0=0 and Global {5,11} carry=0")
+    p.add_argument("--freeze-prelude-postlude", action="store_true", help="Freeze Prelude [0, loop_start) and Postlude [loop_end, L) plus all sconv & layernorms so ONLY Core SWA adapts")
+    p.add_argument("--deep-pass-pure-kl", action="store_true", help="Use pure on-policy teacher KL (distill_kl_alpha=1.0) on step_lp >= 3 steps to eliminate deep-loop SFT forgetting")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -520,6 +543,7 @@ def main() -> None:
     extra_params = {
         param for name, param in wrap.named_parameters()
         if wrapped_to_clean_key(name).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
+        or (args.freeze_attnres_global and wrapped_to_clean_key(name) == "model.message_input.query")
     }
 
     rba_fsdp_hold = os.environ.get("RBA_FSDP_HOLD", "1").strip() != "0"
@@ -740,8 +764,24 @@ def main() -> None:
                 param.requires_grad_(False)
             elif args.freeze_moe_routers and (".mlp.gate." in cname or cname.startswith(("model.embed_tokens.", "lm_head."))):
                 param.requires_grad_(False)
-            elif args.freeze_attnres_global and cname.startswith("model.final_input."):
+            elif (args.freeze_attnres_global or args.freeze_prelude_postlude) and cname.startswith(("model.final_input.", "model.norm.")):
                 param.requires_grad_(False)
+            elif args.freeze_attnres_global and cname == "model.message_input.query":
+                c_globs_q = [
+                    i - wrap.m.loop_start
+                    for i in range(wrap.m.loop_start, wrap.m.loop_end)
+                    if not cfg.is_sliding_layer(i)
+                ]
+                if c_globs_q:
+                    param.register_hook(
+                        lambda g, idx=c_globs_q: g.index_fill(0, torch.tensor(idx, device=g.device), 0.0)
+                    )
+            elif args.freeze_prelude_postlude and cname.startswith("model.layers."):
+                lid_pp = int(cname.split(".")[2])
+                if lid_pp < wrap.m.loop_start or lid_pp >= wrap.m.loop_end or lid_pp in global_lids:
+                    param.requires_grad_(False)
+                elif any(s in cname for s in ("layernorm", "convolution", "sconv", "rel_logits_proj")):
+                    param.requires_grad_(False)
             elif args.freeze_global_attn and cname.startswith("model.layers."):
                 lid = int(cname.split(".")[2])
                 if lid in global_lids and any(s in cname for s in global_attn_subs):
@@ -758,7 +798,7 @@ def main() -> None:
         if not param.requires_grad:
             continue
         name = wrapped_to_clean_key(raw_name)
-        if name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
+        if (name.startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES) or param in extra_params):
             replicated_params.append(param)
         if name.startswith("g_h_"):
             scalar_p.append(param)
@@ -932,6 +972,7 @@ def main() -> None:
         global_n_valid = max(1, int(tok_vec.item()))
 
         step_loss_sum = 0.0
+        step_kl_alpha = 1.0 if (args.deep_pass_pure_kl and step_lp >= 3 and t_wrap is not None) else args.distill_kl_alpha
         for ids, lbl, doc in local_batches:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                 loss, n_valid = wrap(
@@ -940,7 +981,7 @@ def main() -> None:
                     backprop_last=eff_bp,
                     active_loop_passes=step_lp,
                     distill_teacher_passes=step_tp,
-                    distill_kl_alpha=args.distill_kl_alpha,
+                    distill_kl_alpha=step_kl_alpha,
                     distill_kl_temp=args.distill_kl_temp,
                     distill_hid_beta=args.distill_hid_beta,
                     teacher_model=t_wrap,
