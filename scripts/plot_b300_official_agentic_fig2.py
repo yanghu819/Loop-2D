@@ -222,7 +222,7 @@ def generate_fig2(
     panels = [
         ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 91.5)),
         ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
-        ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 104.5)),
+        ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 109.0)),
         ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (30.0, 58.5)),
         ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 98.5)),
         ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 89.5)),
