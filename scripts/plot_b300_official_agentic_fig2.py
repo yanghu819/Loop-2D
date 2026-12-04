@@ -245,7 +245,7 @@ def generate_fig2(
             key=lambda t: t[0],
         )
 
-        xlo, xhi = 158.0, 418.0
+        xlo, xhi = 154.0, 456.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
         all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st + ours_pts]
@@ -263,19 +263,19 @@ def generate_fig2(
                 b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
                 pen = 0.0
                 for p0, p1, p2, p3 in placed_boxes:
-                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.028)
-                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.028)
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.045)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.045)
                     if ox > 0 and oy > 0:
-                        pen += 45000.0 * ox * oy
+                        pen += 60000.0 * ox * oy
                 for px, py in all_pts_norm:
-                    if (b0 - 0.028) <= px <= (b2 + 0.028) and (b1 - 0.038) <= py <= (b3 + 0.038):
-                        pen += 7000.0
+                    if (b0 - 0.035) <= px <= (b2 + 0.035) and (b1 - 0.048) <= py <= (b3 + 0.048):
+                        pen += 9000.0
                 for sx1, sy1, sx2, sy2 in segs_norm:
-                    for t_s in (0.18, 0.36, 0.54, 0.72, 0.88):
+                    for t_s in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                         qx = sx1 + t_s * (sx2 - sx1)
                         qy = sy1 + t_s * (sy2 - sy1)
-                        if (b0 - 0.012) <= qx <= (b2 + 0.012) and (b1 - 0.018) <= qy <= (b3 + 0.018):
-                            pen += 1400.0
+                        if (b0 - 0.018) <= qx <= (b2 + 0.018) and (b1 - 0.025) <= qy <= (b3 + 0.025):
+                            pen += 2200.0
                 pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 22.0
                 if pen < best_pen:
                     best_pen = pen
@@ -291,14 +291,14 @@ def generate_fig2(
             markerfacecolor="#FFFFFF", markeredgewidth=1.9, zorder=4,
         )
         stock_cands = {
-            4: [(0.05, -0.14), (0.04, 0.13), (0.12, -0.12)],
-            3: [(0.02, -0.14), (0.10, -0.13), (-0.07, 0.14)],
-            2: [(0.02, -0.15), (-0.09, -0.14), (0.08, 0.13)],
-            1: [(0.03, -0.14), (-0.11, -0.04), (0.04, 0.13)],
+            4: [(0.05, -0.18), (0.04, 0.17), (-0.08, -0.18), (0.16, -0.16)],
+            3: [(0.04, -0.18), (0.04, 0.17), (0.15, -0.16), (-0.12, 0.17)],
+            2: [(0.13, 0.04), (0.11, 0.17), (-0.14, -0.17), (-0.16, 0.16)],
+            1: [(0.11, 0.02), (0.08, 0.15), (-0.15, -0.02), (0.05, -0.16)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-            tx, ty = _pick_box(xn, yn, bw=0.16, bh=0.115, cands=stock_cands[p_i])
+            tx, ty = _pick_box(xn, yn, bw=0.235, bh=0.14, cands=stock_cands[p_i])
             ax.annotate(
                 f"Stock P={p_i}\n{y_v:.1f}%",
                 xy=(x_v, y_v), xytext=(tx, ty),
@@ -316,8 +316,9 @@ def generate_fig2(
                 markerfacecolor=C_OURS, markeredgecolor="#FFFFFF", markeredgewidth=1.1, zorder=7,
             )
             ours_cands = [
-                (0.01, 0.16), (-0.11, 0.15), (0.12, 0.15), (-0.12, -0.17),
-                (0.02, -0.18), (0.12, -0.17), (-0.04, 0.22), (-0.15, -0.22),
+                (0.00, 0.18), (-0.13, 0.17), (0.13, 0.17), (-0.13, -0.18),
+                (0.00, -0.19), (0.13, -0.18), (-0.06, 0.24), (-0.17, -0.24),
+                (-0.18, 0.04), (0.16, 0.04),
             ]
             for x_v, y_v, p_i in ours_pts:
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
@@ -362,8 +363,8 @@ def generate_fig2(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-png", type=Path, default=Path("figures/fig1_b300_official_agentic_benchmarks.png"))
-    ap.add_argument("--out-pdf", type=Path, default=Path("figures/fig1_b300_official_agentic_benchmarks.pdf"))
+    ap.add_argument("--out-png", type=Path, default=Path("assets/fig1_b300_official_agentic_benchmarks.png"))
+    ap.add_argument("--out-pdf", type=Path, default=Path("assets/fig1_b300_official_agentic_benchmarks.pdf"))
     ap.add_argument("--runs-dir", type=Path, default=Path("/dev/shm/loop2d/runs"))
     ap.add_argument("--unified-family", type=str, default="")
     args = ap.parse_args()

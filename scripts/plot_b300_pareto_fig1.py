@@ -231,8 +231,8 @@ def generate_pareto_fig1(
         )
 
     # Collision-free normalized label placement for Panel B
-    xlo, xhi = 160.0, 418.0
-    ylo, yhi = 61.8, 94.2
+    xlo, xhi = 152.0, 436.0
+    ylo, yhi = 61.5, 95.8
     xspan, yspan = xhi - xlo, yhi - ylo
     placed_boxes: list[tuple[float, float, float, float]] = []
     all_pts_n = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _, _ in stock_b300 + uni_b300]
@@ -250,18 +250,18 @@ def generate_pareto_fig1(
             b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
             pen = 0.0
             for p0, p1, p2, p3 in placed_boxes:
-                ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.025)
-                oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.025)
+                ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.035)
+                oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.035)
                 if ox > 0 and oy > 0:
-                    pen += 50000.0 * ox * oy
+                    pen += 80000.0 * ox * oy
             for px, py in all_pts_n:
-                if (b0 - 0.025) <= px <= (b2 + 0.025) and (b1 - 0.035) <= py <= (b3 + 0.035):
-                    pen += 8000.0
+                if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
+                    pen += 12000.0
             for sx1, sy1, sx2, sy2 in segs_n:
-                for ts in (0.2, 0.4, 0.6, 0.8):
+                for ts in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                     qx, qy = sx1 + ts * (sx2 - sx1), sy1 + ts * (sy2 - sy1)
-                    if (b0 - 0.012) <= qx <= (b2 + 0.012) and (b1 - 0.016) <= qy <= (b3 + 0.016):
-                        pen += 1500.0
+                    if (b0 - 0.015) <= qx <= (b2 + 0.015) and (b1 - 0.02) <= qy <= (b3 + 0.02):
+                        pen += 2500.0
             pen += ((cx - (xn + dx)) ** 2 + (cy - (yn + dy)) ** 2) * 25.0
             if pen < best_pen:
                 best_pen = pen
@@ -273,14 +273,14 @@ def generate_pareto_fig1(
     placed_boxes.append((0.02, 0.03, 0.55, 0.30))
 
     st_cands = {
-        4: [(0.05, -0.15), (0.12, -0.13), (-0.02, -0.17)],
-        3: [(0.03, -0.15), (0.11, -0.14), (-0.06, -0.16)],
-        2: [(0.02, -0.16), (-0.08, -0.16), (0.09, -0.14)],
-        1: [(-0.04, -0.11), (-0.12, 0.04), (0.04, 0.11)],
+        4: [(0.04, 0.14), (0.12, -0.14), (-0.04, -0.18)],
+        3: [(0.04, -0.15), (0.12, -0.14), (-0.06, -0.16)],
+        2: [(0.14, 0.03), (0.13, 0.12), (-0.12, -0.14)],
+        1: [(-0.12, -0.02), (0.04, 0.14), (-0.15, 0.08)],
     }
     for tps, aime_v, _, p_i in stock_b300:
         xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
-        tx, ty = _pick_b2(xn, yn, bw=0.19, bh=0.105, cands=st_cands[p_i])
+        tx, ty = _pick_b2(xn, yn, bw=0.22, bh=0.115, cands=st_cands[p_i])
         ax2.annotate(
             f"Stock P={p_i}\n({tps:.1f}, {aime_v:.2f}%)",
             xy=(tps, aime_v), xytext=(tx, ty),
@@ -289,14 +289,14 @@ def generate_pareto_fig1(
         )
 
     uni_cands = {
-        4: [(0.04, 0.12), (0.14, 0.11), (0.01, -0.15)],
-        3: [(0.02, 0.13), (-0.10, 0.12), (0.12, 0.12)],
-        2: [(-0.02, 0.13), (0.10, 0.12), (-0.13, 0.11)],
-        1: [(-0.05, 0.15), (-0.16, 0.12), (0.02, 0.16)],
+        4: [(0.08, -0.24), (-0.02, -0.26), (0.16, 0.16)],
+        3: [(0.04, 0.16), (0.14, 0.15), (0.04, -0.17)],
+        2: [(0.08, 0.15), (-0.12, 0.15), (-0.16, -0.14)],
+        1: [(-0.20, -0.02), (-0.18, 0.10), (-0.22, -0.10)],
     }
     for tps, aime_v, pool_v, p_i in uni_b300:
         xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
-        tx, ty = _pick_b2(xn, yn, bw=0.255, bh=0.13, cands=uni_cands[p_i])
+        tx, ty = _pick_b2(xn, yn, bw=0.35, bh=0.145, cands=uni_cands[p_i])
         ax2.annotate(
             f"Unified 2D P={p_i}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pool)\n@ {tps:.1f} tok/s",
             xy=(tps, aime_v), xytext=(tx, ty),
@@ -348,8 +348,8 @@ def generate_pareto_fig1(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-png", type=Path, default=Path("figures/fig0_b300_pareto_frontier.png"))
-    ap.add_argument("--out-pdf", type=Path, default=Path("figures/fig0_b300_pareto_frontier.pdf"))
+    ap.add_argument("--out-png", type=Path, default=Path("assets/fig0_b300_pareto_frontier.png"))
+    ap.add_argument("--out-pdf", type=Path, default=Path("assets/fig0_b300_pareto_frontier.pdf"))
     ap.add_argument("--runs-dir", type=Path, default=Path("/dev/shm/loop2d/runs"))
     ap.add_argument("--unified-prefix", type=str, default="")
     args = ap.parse_args()
