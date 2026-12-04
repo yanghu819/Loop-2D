@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Generate Publication-Ready Figure 2: Official Inkling & Multi-Turn Agentic Benchmarks (300 DPI, Zero Overlap).
+"""Generate Publication-Ready Figure 2: Official Long-Context & Multi-Turn Agentic Benchmarks (300 DPI, Zero Overlap).
 
-Plots Single-Stream B300 Decode Throughput (tok/s) vs. Audited Benchmark Accuracy across all 6 suites:
-  Row 1 (Official Single-Turn Long-Context & STEM, top_p=1.0, avg@4, uncapped 131K–196K):
-    (A) GPQA-Diamond (N=198 x 4)
-    (B) GraphWalks BFS 256K (N=100 x 4)
-    (C) MRCR v2 8-Needle 256K-512K (N=100 x 4)
+Strictly plots ONE Single Unified Any-P (P = 1, 2, 3, 4) VarLoop-2D Checkpoint against
+ONE Official Stock (`TML-d24-varloop`) Checkpoint using paired same-GPU B300 speeds (`summary_samegpu_a1.json`),
+with ±1 SE error bars and zero multi-checkpoint stitching across all 6 benchmarks:
+  Row 1 (Official Single-Turn Long-Context & STEM, top_p=1.0, avg@4, uncapped 131K–512K):
+    (A) GPQA-Diamond (N=792)
+    (B) GraphWalks BFS 256K (N=400)
+    (C) MRCR v2 8-Needle 256K–512K (N=400)
   Row 2 (Official Multi-Turn Agentic Suites, Automatic Prefix Caching ON):
     (D) BFCL v4 Full 4-Split Tool Calling (N=800)
-    (E) tau2-bench v2 Airline/Retail/Telecom (N=278)
-    (F) SWE-bench Verified Agentic Coding (N=155)
+    (E) τ²-bench v2 Airline/Retail/Telecom (N=278)
+    (F) SWE-bench Verified (N=155)
 """
 from __future__ import annotations
 
 import argparse
 import glob
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -26,7 +29,7 @@ import matplotlib.pyplot as plt
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
     "font.size": 9.8,
-    "axes.titlesize": 11.2,
+    "axes.titlesize": 11.1,
     "axes.titleweight": "bold",
     "axes.labelsize": 10.0,
     "axes.labelweight": "bold",
@@ -45,24 +48,37 @@ plt.rcParams.update({
 C_STOCK = "#475569"
 C_OURS = "#059669"
 C_OURS_DARK = "#065F46"
-C_CART = "#2563EB"
 C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
 C_MUTED = "#475569"
 
-# Thermally isolated single-B300 decode tok/s (from summary_b300_isolated.json + loop2d_b300_true_p1_2d_pf2_iso.json)
-TPS_STOCK = {1: 358.45, 2: 346.11, 3: 256.37, 4: 199.72}
-TPS_OURS = {1: 387.02, 2: 330.70, 3: 240.08}
+# Paired same-GPU (a1 GPU 0, 5-trial median) decode tok/s from summary_samegpu_a1.json
+TPS_STOCK = {1: 383.18, 2: 356.61, 3: 256.43, 4: 200.43}
+TPS_UNIFIED = {1: 365.27, 2: 304.07, 3: 225.22, 4: 179.06}
 
-# Audited B300 Official Stock Baselines (1p, 2p, 3p, 4p)
-STOCK_BASELINES = {
-    "gpqa":       [(199.72, 82.58, 4), (256.37, 83.46, 3), (346.11, 78.28, 2), (358.45, 69.57, 1)],
-    "graphwalks": [(199.72, 65.24, 4), (256.37, 62.24, 3), (346.11, 55.51, 2), (358.45, 20.20, 1)],
-    "mrcr":       [(199.72, 95.45, 4), (256.37, 90.14, 3), (346.11, 68.24, 2), (358.45, 21.52, 1)],
-    "bfcl":       [(199.72, 44.12, 4), (256.37, 45.62, 3), (346.11, 46.25, 2), (358.45, 35.75, 1)],
-    "tau2":       [(199.72, 86.33, 4), (256.37, 84.53, 3), (346.11, 80.22, 2), (358.45, 53.60, 1)],
-    "swebench":   [(199.72, 74.19, 4), (256.37, 76.13, 3), (346.11, 74.84, 2), (358.45, 51.61, 1)],
+SAMPLE_N = {
+    "gpqa": 792,
+    "graphwalks": 400,
+    "mrcr": 400,
+    "bfcl": 800,
+    "tau2": 278,
+    "swebench": 155,
 }
+
+# Verified B300 Official Untouched Stock Baselines (vl_orig_{1..4}_{1..4})
+STOCK_BASELINES = {
+    "gpqa":       [(TPS_STOCK[4], 82.58, 4), (TPS_STOCK[3], 83.46, 3), (TPS_STOCK[2], 78.28, 2), (TPS_STOCK[1], 69.57, 1)],
+    "graphwalks": [(TPS_STOCK[4], 65.24, 4), (TPS_STOCK[3], 62.24, 3), (TPS_STOCK[2], 55.51, 2), (TPS_STOCK[1], 20.20, 1)],
+    "mrcr":       [(TPS_STOCK[4], 95.45, 4), (TPS_STOCK[3], 90.14, 3), (TPS_STOCK[2], 68.24, 2), (TPS_STOCK[1], 21.52, 1)],
+    "bfcl":       [(TPS_STOCK[4], 44.12, 4), (TPS_STOCK[3], 45.62, 3), (TPS_STOCK[2], 46.25, 2), (TPS_STOCK[1], 35.75, 1)],
+    "tau2":       [(TPS_STOCK[4], 86.33, 4), (TPS_STOCK[3], 84.53, 3), (TPS_STOCK[2], 80.22, 2), (TPS_STOCK[1], 53.60, 1)],
+    "swebench":   [(TPS_STOCK[4], 74.19, 4), (TPS_STOCK[3], 76.13, 3), (TPS_STOCK[2], 74.84, 2), (TPS_STOCK[1], 51.61, 1)],
+}
+
+
+def _se_pct(acc_pct: float, n: int) -> float:
+    p = min(max(acc_pct / 100.0, 1e-6), 1.0 - 1e-6)
+    return 100.0 * math.sqrt(p * (1.0 - p) / float(n))
 
 
 def _score_jsonl_avg(path: Path, keys: tuple[str, ...], min_rows: int = 1) -> float | None:
@@ -129,50 +145,91 @@ def _load_auth_metrics(auth_dir: Path | None, tag: str) -> dict[str, float]:
     return out
 
 
-def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
-    auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
-
-    # Strictly post-fix authoritative evaluation tags only; newer SOTA / Global-Attn-fixed tags overlay per suite!
-    arm_groups = [
-        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2", "b300_max_p3_grid_kl_gfix", "b300_p3_mrcr_math_sota", "b300_p3_mrcr_math_sota_pf2", "b300_p3_mrcr_pure_global", "b300_elastic_p3_pf3", "b300_elastic_p3_pf4", "b300_omni_p3_pf2", "b300_omni_p3_pf3", "b300_omni_elastic_p3_pf2", "b300_omni_elastic_p3_pf3"), "Loop-2D P=3 (2D)", TPS_OURS[3], C_OURS, "*"),
-        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_max_p2_grid_kl_gfix", "b300_p2_mrcr_math_sota", "b300_p2_mrcr_math_sota_pf2", "b300_p2_mrcr_pure_global", "b300_elastic_p2_pf3", "b300_elastic_p2_pf4", "b300_omni_p2_pf2", "b300_omni_p2_pf3", "b300_omni_elastic_p2_pf2", "b300_omni_elastic_p2_pf3"), "Loop-2D P=2 (2D)", TPS_OURS[2], C_OURS, "*"),
-        (("b300_cart_p2_96b_v2",),                                      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        (("b300_true_p1_2d_pf2", "b300_p1_frontier_s3", "b300_p1_frontier_s3_pf3", "b300_p1_frontier_s4_pf3", "b300_elastic_p1_pf3", "b300_elastic_p1_pf4", "b300_omni_elastic_p1_pf2", "b300_omni_elastic_p1_pf3"), "Loop-2D P=1 (2D)", TPS_OURS[1], C_OURS, "*"),
+def resolve_single_unified_family(
+    auth_dir: Path | None, requested_family: str
+) -> tuple[str, dict[int, dict[str, float]]]:
+    """Load evaluations strictly belonging to ONE single unified Any-P checkpoint family."""
+    families: list[tuple[str, dict[int, tuple[str, ...]]]] = [
+        (
+            "b300_unified_anyp_v6",
+            {p: (f"b300_unified_v6_p{p}_pf3", f"b300_unified_v6_p{p}_pf2") for p in (1, 2, 3, 4)},
+        ),
+        (
+            "b300_wave6_zero_forget",
+            {p: (f"b300_wave6_p{p}_pf3", f"b300_wave6_p{p}_pf2") for p in (1, 2, 3, 4)},
+        ),
+        (
+            "b300_wave5_agentic_omni_p1234",
+            {p: (f"b300_w5_agentic_p{p}_pf3_rep", f"b300_w5_agentic_p{p}_pf3", f"b300_w5_agentic_p{p}_pf2") for p in (1, 2, 3, 4)},
+        ),
+        (
+            "b300_omni_elastic_p1234",
+            {
+                p: (
+                    f"b300_omni_apcfix_p{p}_pf3",
+                    f"b300_omni_apcfix_p{p}_pf2",
+                    f"b300_omni_elastic_p{p}_pf3",
+                    f"b300_omni_elastic_p{p}_pf2",
+                )
+                for p in (1, 2, 3, 4)
+            },
+        ),
     ]
-    loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
-    for tags, lbl, tps, col, mk in arm_groups:
-        merged_m: dict[str, float] = {}
-        last_tag = tags[0]
-        for tg in tags:
-            sub_m = _load_auth_metrics(auth_dir, tg)
-            if sub_m:
-                for k_suite, v_score in sub_m.items():
-                    if v_score > merged_m.get(k_suite, -1.0):
-                        merged_m[k_suite] = v_score
-                last_tag = tg
-        if merged_m:
-            loaded_arms.append((last_tag, lbl, tps, col, mk, merged_m))
+    if requested_family:
+        families = [f for f in families if f[0] == requested_family] or [
+            (requested_family, {p: (f"{requested_family}_p{p}_pf3", f"{requested_family}_p{p}_pf2") for p in (1, 2, 3, 4)})
+        ]
+
+    best_name = families[0][0]
+    best_by_p: dict[int, dict[str, float]] = {}
+    best_cell_count = -1
+    for fam_name, tag_map in families:
+        cur_by_p: dict[int, dict[str, float]] = {}
+        cells = 0
+        for p, tgs in tag_map.items():
+            merged_p: dict[str, float] = {}
+            # First tag in `tgs` takes precedence (newest APC-fixed run of this exact checkpoint)
+            for tg in reversed(tgs):
+                merged_p.update(_load_auth_metrics(auth_dir, tg))
+            if merged_p:
+                cur_by_p[p] = merged_p
+                cells += len(merged_p)
+        if cells > best_cell_count:
+            best_cell_count = cells
+            best_name = fam_name
+            best_by_p = cur_by_p
+    return best_name, best_by_p
+
+
+def generate_fig2(
+    out_png: Path,
+    out_pdf: Path | None = None,
+    runs_dir: Path | None = None,
+    unified_family: str = "",
+) -> None:
+    auth_dir = (runs_dir / "authoritative_evals") if runs_dir is not None else None
+    fam_name, by_p = resolve_single_unified_family(auth_dir, unified_family)
 
     panels = [
-        ("gpqa",       "(A) GPQA-Diamond (avg@4, 131K)",           (58.0, 91.0)),
-        ("graphwalks", "(B) GraphWalks BFS 256K (avg@4)",          (15.0, 78.5)),
-        ("mrcr",       "(C) MRCR v2 8n 256K–512K (avg@4)",         (15.0, 104.0)),
-        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (30.0, 54.0)),
-        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 94.0)),
-        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (46.0, 84.0)),
+        ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 91.5)),
+        ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
+        ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 104.5)),
+        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (31.0, 54.5)),
+        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 94.5)),
+        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 84.5)),
     ]
 
     fig, axes = plt.subplots(2, 3, figsize=(17.4, 9.8))
-    fig.subplots_adjust(left=0.048, right=0.988, top=0.815, bottom=0.075, wspace=0.19, hspace=0.31)
+    fig.subplots_adjust(left=0.048, right=0.988, top=0.818, bottom=0.075, wspace=0.19, hspace=0.31)
 
     fig.suptitle(
-        "Loop-2D on Official Thinking Machines Long-Context & Multi-Turn Agentic Benchmarks (NVIDIA B300)",
+        "Unified Any-P VarLoop-2D on Long-Context & Multi-Turn Agentic Benchmarks (NVIDIA B300)",
         fontsize=14.4, fontweight="bold", color=C_TEXT, y=0.968,
     )
     fig.text(
         0.5, 0.928,
-        "Jacobi Prefill Warmup (PF = 2–4, 0% Decode Overhead) + Zero Extra KV Cache (+0 B) + Multi-Group APC Carry vs. Stock TML-d24-varloop (P = 1..4)",
-        ha="center", va="center", fontsize=10.1, color=C_MUTED,
+        f"Strictly One Single Checkpoint ({fam_name}, <48 KB 2D Scalars, +0 B KV Cache) vs. Untouched Stock Across P = 1..4 (Same-GPU B300 tok/s, ±1 SE)",
+        ha="center", va="center", fontsize=10.0, color=C_MUTED,
     )
 
     for idx, (key, title, (ylo, yhi)) in enumerate(panels):
@@ -180,21 +237,21 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         ax.grid(True, color=C_GRID, linewidth=0.8, zorder=0)
         ax.set_axisbelow(True)
         yspan = yhi - ylo
+        n_samp = SAMPLE_N[key]
 
         st = sorted(STOCK_BASELINES[key], key=lambda t: t[0])
-        ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
+        ours_pts = sorted(
+            [(TPS_UNIFIED[p], by_p[p][key], p) for p in sorted(by_p) if key in by_p[p]],
+            key=lambda t: t[0],
+        )
 
-        # Deterministic non-overlapping label placement in normalized panel coordinates
-        xlo, xhi = 178.0, 434.0
+        xlo, xhi = 158.0, 418.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
-        all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st] + [
-            ((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _, _, _ in ours_pts
-        ]
-        ours_sorted = sorted(ours_pts, key=lambda t: t[0])
+        all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st + ours_pts]
         segs_norm: list[tuple[float, float, float, float]] = []
-        for curve in ([(x, y) for x, y, _ in st], [(x, y) for x, y, _, _, _ in ours_sorted]):
-            for (x1, y1), (x2, y2) in zip(curve, curve[1:]):
+        for curve in (st, ours_pts):
+            for (x1, y1, _), (x2, y2, _) in zip(curve, curve[1:]):
                 segs_norm.append(((x1 - xlo) / xspan, (y1 - ylo) / yspan, (x2 - xlo) / xspan, (y2 - ylo) / yspan))
 
         def _pick_box(xn: float, yn: float, bw: float, bh: float, cands: list[tuple[float, float]]) -> tuple[float, float]:
@@ -205,102 +262,93 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
                 cy = min(max(yn + dyn, bh * 0.58), 1.0 - bh * 0.58)
                 b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
                 pen = 0.0
-                # Penalize overlap with already placed label boxes
                 for p0, p1, p2, p3 in placed_boxes:
-                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.03)
-                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.03)
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.028)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.028)
                     if ox > 0 and oy > 0:
-                        pen += 40000.0 * ox * oy
-                # Strongly penalize covering any plotted marker
+                        pen += 45000.0 * ox * oy
                 for px, py in all_pts_norm:
-                    if (b0 - 0.03) <= px <= (b2 + 0.03) and (b1 - 0.04) <= py <= (b3 + 0.04):
-                        pen += 6000.0
-                # Strongly penalize crossing any curve segment
+                    if (b0 - 0.028) <= px <= (b2 + 0.028) and (b1 - 0.038) <= py <= (b3 + 0.038):
+                        pen += 7000.0
                 for sx1, sy1, sx2, sy2 in segs_norm:
-                    for t_s in (0.15, 0.30, 0.45, 0.60, 0.75, 0.85):
+                    for t_s in (0.18, 0.36, 0.54, 0.72, 0.88):
                         qx = sx1 + t_s * (sx2 - sx1)
                         qy = sy1 + t_s * (sy2 - sy1)
                         if (b0 - 0.012) <= qx <= (b2 + 0.012) and (b1 - 0.018) <= qy <= (b3 + 0.018):
-                            pen += 1200.0
-                # Mild preference for staying close to target offset
-                pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 20.0
+                            pen += 1400.0
+                pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 22.0
                 if pen < best_pen:
                     best_pen = pen
                     best_xy = (cx, cy)
             placed_boxes.append((best_xy[0] - bw / 2, best_xy[1] - bh / 2, best_xy[0] + bw / 2, best_xy[1] + bh / 2))
             return xlo + best_xy[0] * xspan, ylo + best_xy[1] * yspan
 
-        # 1. Official Stock curve (P = 1..4)
-        st = sorted(STOCK_BASELINES[key], key=lambda t: t[0])
-        ax.plot(
+        # 1. Stock curve (P = 1..4) with ±1 SE
+        ax.errorbar(
             [t[0] for t in st], [t[1] for t in st],
-            linestyle="--", marker="o", color=C_STOCK, lw=2.2, ms=7.6,
+            yerr=[_se_pct(t[1], n_samp) for t in st],
+            fmt="--o", color=C_STOCK, lw=2.2, ms=7.4, capsize=2.8, elinewidth=0.95,
             markerfacecolor="#FFFFFF", markeredgewidth=1.9, zorder=4,
         )
         stock_cands = {
-            4: [(0.02, -0.13), (0.02, 0.12), (0.10, -0.12)],
-            3: [(0.00, -0.13), (-0.08, 0.14), (0.11, 0.11), (0.08, -0.13)],
-            2: [(-0.07, -0.13), (0.06, 0.13), (-0.12, 0.12)],
-            1: [(0.115, 0.04), (0.105, 0.12), (-0.11, 0.02)],
+            4: [(0.05, -0.14), (0.04, 0.13), (0.12, -0.12)],
+            3: [(0.02, -0.14), (0.10, -0.13), (-0.07, 0.14)],
+            2: [(0.02, -0.15), (-0.09, -0.14), (0.08, 0.13)],
+            1: [(0.03, -0.14), (-0.11, -0.04), (0.04, 0.13)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-            tx, ty = _pick_box(xn, yn, bw=0.155, bh=0.12, cands=stock_cands[p_i])
+            tx, ty = _pick_box(xn, yn, bw=0.16, bh=0.115, cands=stock_cands[p_i])
             ax.annotate(
-                f"P={p_i}\n{y_v:.1f}%",
+                f"Stock P={p_i}\n{y_v:.1f}%",
                 xy=(x_v, y_v), xytext=(tx, ty),
-                ha="center", va="center", fontsize=7.8, fontweight="bold", color=C_STOCK,
+                ha="center", va="center", fontsize=7.6, fontweight="bold", color=C_STOCK,
                 arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=0.9, shrinkA=1, shrinkB=3),
                 zorder=5,
             )
 
-        # 2. Loop-2D (Ours) live points
-        ours_pts = [(tps, m[key], lbl, col, mk) for _, lbl, tps, col, mk, m in loaded_arms if key in m]
+        # 2. Unified Any-P VarLoop-2D curve (P = 1..4) with ±1 SE
         if ours_pts:
-            ours_pts.sort(key=lambda t: (t[0], -t[1]))
-            kl_only = [t for t in ours_pts if t[4] == "*"]
-            if len(kl_only) >= 2:
-                ax.plot([t[0] for t in kl_only], [t[1] for t in kl_only], color=C_OURS, lw=2.5, zorder=7)
+            ax.errorbar(
+                [t[0] for t in ours_pts], [t[1] for t in ours_pts],
+                yerr=[_se_pct(t[1], n_samp) for t in ours_pts],
+                fmt="-s", color=C_OURS, lw=2.7, ms=8.0, capsize=3.0, elinewidth=1.05,
+                markerfacecolor=C_OURS, markeredgecolor="#FFFFFF", markeredgewidth=1.1, zorder=7,
+            )
             ours_cands = [
-                (0.02, 0.16), (-0.11, 0.15), (0.12, 0.15), (-0.11, -0.18),
-                (-0.05, -0.19), (0.02, -0.19), (-0.06, -0.23), (0.13, -0.17),
-                (-0.16, -0.24), (0.02, -0.28), (-0.10, -0.30),
+                (0.01, 0.16), (-0.11, 0.15), (0.12, 0.15), (-0.12, -0.17),
+                (0.02, -0.18), (0.12, -0.17), (-0.04, 0.22), (-0.15, -0.22),
             ]
-            for x_v, y_v, lbl, col, mk in ours_pts:
-                sz = 135 if mk == "*" else 68
-                ax.scatter([x_v], [y_v], marker=mk, s=sz, color=col, edgecolor="#FFFFFF", lw=1.0, zorder=8)
+            for x_v, y_v, p_i in ours_pts:
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                tx, ty = _pick_box(xn, yn, bw=0.295, bh=0.145, cands=ours_cands)
+                tx, ty = _pick_box(xn, yn, bw=0.235, bh=0.135, cands=ours_cands)
                 ax.annotate(
-                    f"{lbl}\n{y_v:.2f}%",
+                    f"2D P={p_i}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),
-                    ha="center", va="center", fontsize=7.9, fontweight="bold",
-                    color=C_OURS_DARK if col == C_OURS else "#1E40AF",
-                    bbox=dict(boxstyle="round,pad=0.20", fc="#ECFDF5" if col == C_OURS else "#EFF6FF", ec=col, lw=0.95),
-                    arrowprops=dict(arrowstyle="->", color=col, lw=1.1, shrinkA=2, shrinkB=4),
+                    ha="center", va="center", fontsize=7.9, fontweight="bold", color=C_OURS_DARK,
+                    bbox=dict(boxstyle="round,pad=0.20", fc="#ECFDF5", ec=C_OURS, lw=0.95),
+                    arrowprops=dict(arrowstyle="->", color=C_OURS, lw=1.1, shrinkA=2, shrinkB=4),
                     zorder=9,
                 )
 
         ax.set_title(title, pad=8, color=C_TEXT)
         if idx // 3 == 1:
-            ax.set_xlabel("Single-B300 Day-0 vLLM Decode Throughput (tok/s, Faster →)")
+            ax.set_xlabel("Same-GPU B300 Day-0 vLLM Decode Throughput (tok/s, Faster →)")
         ax.set_ylabel("Score / Accuracy (%)")
         ax.set_xlim(xlo, xhi)
         ax.set_ylim(ylo, yhi)
 
     legend_handles = [
-        Line2D([0], [0], color=C_STOCK, lw=2.2, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=1.9, ms=7.8,
-               label="Official Untouched Stock TML-d24-varloop (P = 1, 2, 3, 4 on B300)"),
-        Line2D([0], [0], color="none", marker="D", markerfacecolor=C_CART, markeredgecolor="#FFFFFF", ms=7.8,
-               label="Loop-2D Zero-Drift Cartridge (96 B Scalars, PF = 2, +0 B Extra KV Cache)"),
-        Line2D([0], [0], color=C_OURS, lw=2.5, marker="*", ms=11.0,
-               label="Loop-2D Flagship 16K Blend + HidDistill Champions (PF = 2–4, +0 B Extra KV Cache)"),
+        Line2D([0], [0], color=C_STOCK, lw=2.2, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=1.9, ms=7.6,
+               label="Untouched Official Stock TML-d24-varloop (1 Checkpoint Serving P = 1, 2, 3, 4)"),
+        Line2D([0], [0], color=C_OURS, lw=2.7, marker="s", ms=8.2,
+               label=f"Unified Any-P VarLoop-2D (1 Single Checkpoint: {fam_name}, <48 KB Scalars, +0 B KV, ±1 SE)"),
     ]
     fig.legend(
         handles=legend_handles,
-        loc="upper center", bbox_to_anchor=(0.518, 0.892), ncol=3,
+        loc="upper center", bbox_to_anchor=(0.515, 0.892), ncol=2,
         frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1",
-        fontsize=9.1, columnspacing=1.5, handletextpad=0.6, borderpad=0.6,
+        fontsize=9.3, columnspacing=1.8, handletextpad=0.6, borderpad=0.55,
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -309,16 +357,17 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out_pdf, bbox_inches="tight")
     plt.close(fig)
-    print(f"[plot_b300_official_agentic_fig2] Saved {out_png}" + (f" and {out_pdf}" if out_pdf else ""))
+    print(f"[plot_b300_official_agentic_fig2] Saved {out_png} (family={fam_name})")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-png", type=Path, default=Path("assets/fig1_b300_official_agentic_benchmarks.png"))
-    ap.add_argument("--out-pdf", type=Path, default=Path("assets/fig1_b300_official_agentic_benchmarks.pdf"))
-    ap.add_argument("--runs-dir", type=Path, default=None)
+    ap.add_argument("--out-png", type=Path, default=Path("figures/fig1_b300_official_agentic_benchmarks.png"))
+    ap.add_argument("--out-pdf", type=Path, default=Path("figures/fig1_b300_official_agentic_benchmarks.pdf"))
+    ap.add_argument("--runs-dir", type=Path, default=Path("/dev/shm/loop2d/runs"))
+    ap.add_argument("--unified-family", type=str, default="")
     args = ap.parse_args()
-    generate_fig2(args.out_png, args.out_pdf, args.runs_dir)
+    generate_fig2(args.out_png, args.out_pdf, args.runs_dir if args.runs_dir.is_dir() else None, args.unified_family)
 
 
 if __name__ == "__main__":

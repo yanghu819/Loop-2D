@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Generate Publication-Ready Camera-Ready Figure 1 (Matplotlib, 300 DPI, Zero Overlap).
 
-Outputs both PNG (300 DPI) and vector PDF:
-  - Panel (A): Prior H200 Verified Same-Kernel Frontier (AIME 24/25/26 Mean %, 720 rollouts/pt)
-  - Panel (B): This Cluster — NVIDIA Blackwell B300 (SM100) Measured Results (Comp. Math Pooled %,
-               1,040 rollouts/pt: Sealed Stock P=1..3/4 Curve, Wave-1 OpenR1 Loop-2D,
-               Causal Wire-Cut -14.52%, and Wave-2 9-Pillar On-Policy KL Champions)
+Strictly compares ONE Single Unified Any-P (P = 1, 2, 3, 4) VarLoop-2D Checkpoint against
+ONE Untouched Official Stock (`TML-d24-varloop`) Checkpoint using paired same-GPU B300 throughput:
+  - Panel (A): Prior H200 Reference Frontier (AIME 24/25/26 Mean %, 720 rollouts/pt, ±1 SE)
+  - Panel (B): NVIDIA Blackwell B300 (SM100) Same-GPU Frontier (Single Unified Any-P VarLoop-2D
+               vs. Untouched Official Stock across P = 1, 2, 3, 4, ±1 SE, Zero Multi-Model Stitching)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -20,13 +21,13 @@ import matplotlib.pyplot as plt
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
-    "font.size": 10.5,
-    "axes.titlesize": 12.2,
+    "font.size": 10.4,
+    "axes.titlesize": 12.0,
     "axes.titleweight": "bold",
-    "axes.labelsize": 11.0,
+    "axes.labelsize": 10.8,
     "axes.labelweight": "bold",
-    "xtick.labelsize": 10.0,
-    "ytick.labelsize": 10.0,
+    "xtick.labelsize": 9.8,
+    "ytick.labelsize": 9.8,
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.edgecolor": "#CBD5E1",
@@ -39,18 +40,31 @@ plt.rcParams.update({
 
 C_BLUE = "#2563EB"
 C_BLUE_DARK = "#1E40AF"
-C_TEAL = "#0D9488"
 C_STOCK = "#475569"
-C_VIOLET = "#7C3AED"
-C_VIOLET_DARK = "#5B21B6"
-C_RED = "#DC2626"
 C_GREEN = "#059669"
+C_GREEN_DARK = "#065F46"
 C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
 C_MUTED = "#475569"
 
+# Paired same-GPU (a1 GPU 0, 5-trial median) decode throughput from summary_samegpu_a1.json
+B300_TPS_STOCK = {1: 383.18, 2: 356.61, 3: 256.43, 4: 200.43}
+B300_TPS_UNIFIED = {1: 365.27, 2: 304.07, 3: 225.22, 4: 179.06}
 
-def _load_aime_mean_and_pooled(runs_dir: Path | None, subdir: str) -> tuple[float, float] | None:
+SEALED_B300_STOCK_MATH = {
+    1: (65.56, 74.71),
+    2: (83.33, 88.08),
+    3: (85.83, 90.10),
+    4: (87.22, 90.96),
+}
+
+
+def _se_pct(acc_pct: float, n: int) -> float:
+    p = min(max(acc_pct / 100.0, 1e-6), 1.0 - 1e-6)
+    return 100.0 * math.sqrt(p * (1.0 - p) / float(n))
+
+
+def _load_math_summary(runs_dir: Path | None, subdir: str) -> tuple[float, float] | None:
     if runs_dir is None:
         return None
     sf = runs_dir / subdir / "summary.json"
@@ -59,304 +73,268 @@ def _load_aime_mean_and_pooled(runs_dir: Path | None, subdir: str) -> tuple[floa
     try:
         d = json.loads(sf.read_text())["arms"]["target"]
         b = d["benchmarks"]
-        aime_mean = (float(b["aime24"]["acc_pct"]) + float(b["aime25"]["acc_pct"]) + float(b["aime26"]["acc_pct"])) / 3.0
-        pooled = float(d["competition_pooled_pct"])
+        if all(k in b for k in ("aime24", "aime25", "aime26")):
+            aime_mean = (
+                float(b["aime24"]["acc_pct"]) + float(b["aime25"]["acc_pct"]) + float(b["aime26"]["acc_pct"])
+            ) / 3.0
+        elif all(k in b for k in ("aime24", "aime25")):
+            aime_mean = (float(b["aime24"]["acc_pct"]) + float(b["aime25"]["acc_pct"])) / 2.0
+        else:
+            return None
+        pooled = float(d.get("competition_pooled_pct", d.get("overall_pooled_pct", aime_mean)))
         return aime_mean, pooled
     except Exception:
         return None
 
 
-def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | None = None) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.8, 7.7))
-    fig.subplots_adjust(left=0.050, right=0.988, top=0.735, bottom=0.112, wspace=0.175)
+def _resolve_single_unified_math(
+    runs_dir: Path | None, requested_prefix: str
+) -> tuple[str, dict[int, tuple[float, float]]]:
+    """Load P=1..4 strictly from ONE single unified checkpoint prefix (zero cross-model stitching)."""
+    candidates = (
+        [requested_prefix]
+        if requested_prefix
+        else [
+            "eval_b300_unified_v6",
+            "eval_b300_wave6_zero_forget",
+            "eval_b300_w5_agentic",
+            "eval_b300_omni_elastic",
+            "eval_b300_elastic_v2",
+        ]
+    )
+    best_prefix = candidates[0]
+    best_pts: dict[int, tuple[float, float]] = {}
+    for pref in candidates:
+        pts: dict[int, tuple[float, float]] = {}
+        for p in (1, 2, 3, 4):
+            for sfx in (f"{pref}_p{p}_comp", f"{pref}_p{p}_pf3_comp", f"{pref}_p{p}_pf4_comp"):
+                m = _load_math_summary(runs_dir, sfx)
+                if m is not None:
+                    pts[p] = m
+                    break
+        if len(pts) > len(best_pts):
+            best_pts = pts
+            best_prefix = pref
+            if len(pts) == 4:
+                break
+    return best_prefix, best_pts
 
-    # ---- Global Title & Subtitle ----
+
+def generate_pareto_fig1(
+    out_png: Path,
+    out_pdf: Path | None = None,
+    runs_dir: Path | None = None,
+    unified_prefix: str = "",
+) -> None:
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.8, 7.6))
+    fig.subplots_adjust(left=0.052, right=0.988, top=0.745, bottom=0.115, wspace=0.18)
+
+    chosen_prefix, unified_pts = _resolve_single_unified_math(runs_dir, unified_prefix)
+    ckpt_tag = chosen_prefix.replace("eval_", "")
+
     fig.suptitle(
-        "Loop-2D: Reasoning Accuracy vs. Official Day-0 vLLM Decode Throughput (26.4B TML-d24-varloop)",
-        fontsize=14.8, fontweight="bold", color=C_TEXT, y=0.968,
+        "Loop-2D: Reasoning Accuracy vs. Paired Same-GPU vLLM Decode Throughput (26.4B TML-d24-varloop)",
+        fontsize=14.6, fontweight="bold", color=C_TEXT, y=0.968,
     )
     fig.text(
-        0.5, 0.926,
-        "Unified 2D-AttnRes + Core-Only Minimalism (96–480 B Scalars, +0 B Extra KV Cache) · NVFP4 + MXFP8 CUDAGraph Engine (B = 1)",
-        ha="center", va="center", fontsize=10.4, color=C_MUTED,
+        0.5, 0.925,
+        f"Single Unified Any-P VarLoop-2D Checkpoint ({ckpt_tag}, <48 KB 2D Scalars, +0 B Extra KV Cache) vs. Untouched Stock Across P = 1..4",
+        ha="center", va="center", fontsize=10.2, color=C_MUTED,
     )
 
     # =========================================================================
-    # PANEL (A): Prior H200 Verified Same-Kernel Frontier (Paper Reference)
+    # PANEL (A): Prior H200 Verified Same-Kernel Reference Frontier
     # =========================================================================
     ax1.grid(True, color=C_GRID, linewidth=0.85, zorder=0)
     ax1.set_axisbelow(True)
 
-    st_x = [130.87, 166.81, 230.59, 368.09]
-    st_y = [88.06, 85.97, 84.44, 66.81]
-    ou_x = [165.61, 216.51, 323.41]
-    ou_y = [88.61, 87.36, 83.89]
-    fa_x = [165.61, 226.46]
-    fa_y = [87.92, 86.39]
+    st_h200 = [(130.87, 88.06, 4), (166.81, 85.97, 3), (230.59, 84.44, 2), (368.09, 66.81, 1)]
+    ou_h200 = [(165.61, 88.61, 3), (216.51, 87.36, 2), (323.41, 83.89, 1)]
 
-    ax1.plot(
-        st_x, st_y, linestyle="--", marker="o", color=C_STOCK, lw=2.2, ms=8.0,
-        markerfacecolor="#FFFFFF", markeredgewidth=2.0, zorder=3,
+    ax1.errorbar(
+        [x for x, _, _ in st_h200], [y for _, y, _ in st_h200],
+        yerr=[_se_pct(y, 720) for _, y, _ in st_h200],
+        fmt="--o", color=C_STOCK, lw=2.2, ms=8.0, capsize=3.0, elinewidth=1.0,
+        markerfacecolor="#FFFFFF", markeredgewidth=2.0, zorder=4,
     )
-    ax1.plot(
-        ou_x, ou_y, linestyle="-", marker="o", color=C_BLUE, lw=3.0, ms=9.2,
-        markerfacecolor=C_BLUE, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=5,
-    )
-    ax1.scatter(
-        fa_x, fa_y, marker="D", s=82, color=C_TEAL, edgecolor="#FFFFFF", lw=1.2, zorder=6,
+    ax1.errorbar(
+        [x for x, _, _ in ou_h200], [y for _, y, _ in ou_h200],
+        yerr=[_se_pct(y, 720) for _, y, _ in ou_h200],
+        fmt="-o", color=C_BLUE, lw=3.0, ms=9.0, capsize=3.2, elinewidth=1.1,
+        markerfacecolor=C_BLUE, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=6,
     )
 
-    ann_kw_blue = dict(arrowprops=dict(arrowstyle="->", color=C_BLUE_DARK, lw=1.25, shrinkA=2, shrinkB=5))
-    ann_kw_teal = dict(arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.25, shrinkA=2, shrinkB=5))
-    ann_kw_stock = dict(arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.15, shrinkA=2, shrinkB=5))
+    ann_blue = dict(arrowprops=dict(arrowstyle="->", color=C_BLUE_DARK, lw=1.25, shrinkA=2, shrinkB=5))
+    ann_stock = dict(arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.15, shrinkA=2, shrinkB=5))
 
-    ax1.annotate(
-        "Loop-2D P=3\n(166, 88.61%)", xy=(165.61, 88.61), xytext=(133.0, 91.1),
-        ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_kw_blue,
-    )
-    ax1.annotate(
-        "Minimal P=3 (672 B)\n(166, 87.92%)", xy=(165.61, 87.92), xytext=(197.0, 91.2),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_TEAL, **ann_kw_teal,
-    )
-    ax1.annotate(
-        "Loop-2D P=2\n(217, 87.36%)", xy=(216.51, 87.36), xytext=(258.0, 90.8),
-        ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_kw_blue,
-    )
-    ax1.annotate(
-        "Zero-ws P=2 (PF=1)\n(226, 86.39%)", xy=(226.46, 86.39), xytext=(318.0, 88.8),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_TEAL, **ann_kw_teal,
-    )
-    ax1.annotate(
-        "Loop-2D P=1 (480 B)\n(323, 83.89%)", xy=(323.41, 83.89), xytext=(362.0, 85.3),
-        ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_kw_blue,
-    )
+    ax1.annotate("Loop-2D P=3\n(166, 88.61%)", xy=(165.61, 88.61), xytext=(152.0, 91.5),
+                 ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
+    ax1.annotate("Loop-2D P=2\n(217, 87.36%)", xy=(216.51, 87.36), xytext=(246.0, 90.8),
+                 ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
+    ax1.annotate("Loop-2D P=1\n(323, 83.89%)", xy=(323.41, 83.89), xytext=(348.0, 86.8),
+                 ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
 
-    ax1.annotate(
-        "Stock P=4\n(131, 88.06%)", xy=(130.87, 88.06), xytext=(129.0, 82.2),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_kw_stock,
-    )
-    ax1.annotate(
-        "Stock P=3\n(167, 85.97%)", xy=(166.81, 85.97), xytext=(181.0, 80.5),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_kw_stock,
-    )
-    ax1.annotate(
-        "Stock P=2\n(231, 84.44%)", xy=(230.59, 84.44), xytext=(240.0, 79.8),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_kw_stock,
-    )
-    ax1.text(
-        366.0, 64.6, "Stock P=1\n(368, 66.81%)",
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK,
-    )
-
-    ax1.annotate(
-        "", xy=(325.5, 83.2), xytext=(366.0, 67.6),
-        arrowprops=dict(arrowstyle="-|>,head_length=0.6,head_width=0.35", color=C_BLUE, lw=2.0),
-    )
-    ax1.text(
-        351.0, 74.8, "+17.08% AIME\nat P = 1 (+480 B)",
-        ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK,
-        bbox=dict(boxstyle="round,pad=0.28", fc="#EFF6FF", ec=C_BLUE, lw=1.0), zorder=7,
-    )
+    ax1.annotate("Stock P=4\n(131, 88.06%)", xy=(130.87, 88.06), xytext=(132.0, 82.0),
+                 ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
+    ax1.annotate("Stock P=3\n(167, 85.97%)", xy=(166.81, 85.97), xytext=(186.0, 80.5),
+                 ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
+    ax1.annotate("Stock P=2\n(231, 84.44%)", xy=(230.59, 84.44), xytext=(246.0, 79.6),
+                 ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
+    ax1.annotate("Stock P=1\n(368, 66.81%)", xy=(368.09, 66.81), xytext=(366.0, 63.8),
+                 ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
 
     ax1.text(
-        113.0, 64.2,
-        "Prior H200 Reference Summary (720 rollouts/pt):\n"
+        113.0, 64.0,
+        "Prior H200 Reference (720 rollouts/pt, ±1 SE):\n"
+        "• Loop-2D P=1: +17.08% over Stock P=1\n"
         "• Loop-2D P=2 (87.36%) > Stock P=3 at 1.30× TPS\n"
-        "• Zero-ws P=2 (86.39%) > Stock P=3 at 1.36× TPS\n"
         "• Loop-2D P=3 (88.61%) > Stock P=4 at 1.27× TPS",
         ha="left", va="bottom", fontsize=8.5, color=C_TEXT,
-        bbox=dict(boxstyle="round,pad=0.38", fc="#F8FAFC", ec="#CBD5E1", lw=1.0), zorder=7,
+        bbox=dict(boxstyle="round,pad=0.36", fc="#F8FAFC", ec="#CBD5E1", lw=1.0), zorder=7,
     )
 
-    ax1.set_title("(A) Prior H200 Reference Frontier (AIME 24/25/26 Mean %)", pad=11, color=C_TEXT)
+    ax1.set_title("(A) Prior H200 Reference Frontier (AIME Mean %, ±1 SE)", pad=10, color=C_TEXT)
     ax1.set_xlabel("Day-0 vLLM Single-Stream Throughput on NVIDIA H200 (tok/s, Faster →)")
-    ax1.set_ylabel("AIME 24 / 25 / 26 Mean Accuracy (%)")
-    ax1.set_xlim(106.0, 408.0)
-    ax1.set_ylim(62.5, 93.2)
+    ax1.set_ylabel("AIME Mean Accuracy (%)")
+    ax1.set_xlim(106.0, 406.0)
+    ax1.set_ylim(61.8, 93.8)
 
     # =========================================================================
-    # PANEL (B): Live NVIDIA Blackwell B300 (SM100) Frontier (AIME 24/25/26 Mean %)
+    # PANEL (B): Paired Same-GPU B300 Frontier (1 Unified Checkpoint vs 1 Stock)
     # =========================================================================
     ax2.grid(True, color=C_GRID, linewidth=0.85, zorder=0)
     ax2.set_axisbelow(True)
 
-    # 1. Sealed B300 Stock Curve (Thermally Isolated Single-B300 vLLM tok/s, AIME 24/25/26 Mean %)
-    b300_stock_tps = [(4, 199.72), (3, 256.37), (2, 346.11), (1, 358.45)]
-    default_sealed_stock = {4: (87.22, 90.96), 3: (85.83, 90.10), 2: (83.33, 88.08), 1: (65.56, 74.71)}
-    live_stock_pts = []
-    for p_idx, tps in b300_stock_tps:
-        res_st = _load_aime_mean_and_pooled(runs_dir, f"b300_stock_p{p_idx}_comp")
-        if res_st is None and p_idx in default_sealed_stock:
-            res_st = default_sealed_stock[p_idx]
-        if res_st is not None:
-            live_stock_pts.append((tps, res_st[0], res_st[1], p_idx))
+    stock_b300: list[tuple[float, float, float, int]] = []
+    for p_i in (4, 3, 2, 1):
+        res_s = _load_math_summary(runs_dir, f"b300_stock_p{p_i}_comp") or SEALED_B300_STOCK_MATH[p_i]
+        stock_b300.append((B300_TPS_STOCK[p_i], res_s[0], res_s[1], p_i))
+    stock_b300.sort(key=lambda t: t[0])
 
-    if live_stock_pts:
-        live_stock_pts.sort(key=lambda t: t[0])
-        ax2.plot(
-            [t[0] for t in live_stock_pts], [t[1] for t in live_stock_pts],
-            linestyle="--", marker="o", color=C_STOCK, lw=2.5, ms=9.0,
-            markerfacecolor="#FFFFFF", markeredgewidth=2.2, zorder=5,
-        )
-        stock_ann_offsets = {
-            4: (202.0, 81.8),
-            3: (250.0, 80.2),
-            2: (324.0, 72.6),
-            1: (358.5, 63.6),
-        }
-        for tps, aime_v, _, p_idx in live_stock_pts:
-            lx, ly = stock_ann_offsets[p_idx]
-            if p_idx == 1:
-                ax2.text(
-                    lx, ly, f"B300 Stock P=1\n({tps:.1f}, {aime_v:.2f}%)",
-                    ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK,
-                )
-            else:
-                ax2.annotate(
-                    f"B300 Stock P={p_idx}\n({tps:.1f}, {aime_v:.2f}%)",
-                    xy=(tps, aime_v), xytext=(lx, ly),
-                    ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK,
-                    arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.2, shrinkA=2, shrinkB=5),
-                    zorder=6,
-                )
-
-    # 2. Sealed B300 Loop-2D Pareto Frontier & Cartridges (exact same AIME 24/25/26 Mean % metric!)
-    # Select best verified post-2e557ed checkpoint per loop budget P (strictly post-fix directories only).
-    def _pick_dir(cands: list[str]) -> str:
-        best_c = cands[-1]
-        best_key = (-1.0, -1.0)
-        if runs_dir is not None:
-            for c in cands:
-                res_c = _load_aime_mean_and_pooled(runs_dir, c)
-                if res_c is not None and res_c > best_key:
-                    best_key = res_c
-                    best_c = c
-        return best_c
-
-    p3_dir = _pick_dir(["eval_b300_omni_elastic_p3_comp", "eval_b300_omni_p3_comp", "eval_b300_p3_mrcr_pure_global_comp", "eval_b300_elastic_p3_pf4_comp", "eval_b300_p3_mrcr_math_sota_comp", "eval_b300_max_p3_grid_kl_gfix_comp", "eval_b300_max_p3_grid_kl_comp_v2"])
-    p2_dir = _pick_dir(["eval_b300_omni_elastic_p2_comp", "eval_b300_omni_p2_comp", "eval_b300_p2_mrcr_pure_global_comp", "eval_b300_p2_mrcr_math_sota_comp", "eval_b300_max_p2_grid_kl_gfix_comp", "eval_b300_max_p2_grid_kl_comp_v2"])
-    p1_dir = _pick_dir(["eval_b300_omni_elastic_p1_comp", "eval_b300_p1_frontier_s4_pf4_comp", "eval_b300_p1_frontier_s3_pf4_comp", "eval_b300_p1_frontier_s3_comp", "eval_b300_true_p1_2d_comp_v2"])
-    flagship_candidates = [
-        (p3_dir,                         "Loop-2D P=3 Grid",       240.08, (218.0, 91.2), C_GREEN, "*"),
-        (p2_dir,                         "Loop-2D P=2 Grid",       330.70, (313.0, 90.9), C_GREEN, "*"),
-        (p1_dir,                         "Loop-2D P=1 (2D)",       387.02, (392.5, 88.2), C_GREEN, "*"),
-    ]
-    cartridge_candidates = [
-        ("eval_b300_v8_p2_96b_kl_comp_v2", "Loop-2D Min P=2 (96 B)", 330.70, (291.0, 82.5)),
-        ("eval_b300_cart_p2_96b_comp_v2",  "Zero-Drift P=2 (96 B)",  330.70, (296.0, 77.6)),
-    ]
-
-    fl_pts = []
-    for subdir, lbl, tps, (lx, ly), col, mk in flagship_candidates:
-        res_f = _load_aime_mean_and_pooled(runs_dir, subdir)
-        if res_f is not None:
-            eff_ly = max(res_f[0] + 6.2, 80.2) if "P=1" in lbl else ly
-            fl_pts.append((tps, res_f[0], res_f[1], lbl, lx, eff_ly))
-    if fl_pts:
-        fl_pts.sort(key=lambda t: t[0])
-        ax2.plot(
-            [t[0] for t in fl_pts], [t[1] for t in fl_pts],
-            linestyle="-", marker="*", color=C_GREEN, lw=3.0, ms=14.0, zorder=8,
-        )
-        for tps, aime_v, pool_v, lbl, lx, ly in fl_pts:
-            if "P=3" in lbl and aime_v > 87.22:
-                extra_tag = " (> Stock P=4!)"
-            elif "P=2" in lbl and aime_v > 85.83:
-                extra_tag = " (> Stock P=3!)"
-            else:
-                extra_tag = ""
-            ax2.annotate(
-                f"{lbl}{extra_tag}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pooled)\n@ {tps:.1f} tok/s",
-                xy=(tps, aime_v), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.3, fontweight="bold", color="#065F46",
-                bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C_GREEN, lw=1.2),
-                arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.4, shrinkA=2, shrinkB=6),
-                zorder=9,
-            )
-
-    for subdir, lbl, tps, (lx, ly) in cartridge_candidates:
-        res_c = _load_aime_mean_and_pooled(runs_dir, subdir)
-        if res_c is not None:
-            ax2.scatter([tps], [res_c[0]], marker="D", s=68, color=C_TEAL, edgecolor="#FFFFFF", lw=1.1, zorder=7)
-            conn = "arc3,rad=0.18" if "Zero-Drift" in lbl else "arc3,rad=0.0"
-            ax2.annotate(
-                f"{lbl}\n({tps:.1f}, {res_c[0]:.2f}%)",
-                xy=(tps, res_c[0]), xytext=(lx, ly),
-                ha="center", va="center", fontsize=8.3, fontweight="bold", color=C_TEAL,
-                arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.15, shrinkA=2, shrinkB=5, connectionstyle=conn),
-                zorder=8,
-            )
-
-    # Horizontal dashed reference line showing Loop-2D P=2 Grid > B300 Stock P=3 (85.83%)!
-    if any("P=2" in t[3] and t[1] > 85.83 for t in fl_pts):
-        ax2.plot([256.37, 330.70], [85.83, 85.83], linestyle=":", color=C_GREEN, lw=1.5, zorder=4)
-        ax2.annotate(
-            "", xy=(330.70, 85.83), xytext=(256.37, 85.83),
-            arrowprops=dict(arrowstyle="-|>", color=C_GREEN, lw=1.5, ls=":"), zorder=4,
-        )
-        ax2.text(
-            284.0, 87.35, "1.29× Faster + Higher AIME",
-            ha="center", va="center", fontsize=8.0, fontweight="bold", color="#065F46",
-            bbox=dict(boxstyle="round,pad=0.20", fc="#FFFFFF", ec=C_GREEN, lw=0.9), zorder=9,
-        )
-
-    # Up-and-right callout arrow from B300 Stock P=1 (358.45, 65.56) -> Loop-2D P=1 (387.02, p1_y)!
-    p1_matches = [t for t in fl_pts if "P=1" in t[3]]
-    if p1_matches:
-        p1_tps, p1_aime, p1_pool, _, _, _ = p1_matches[0]
-        gain_p1 = p1_aime - 65.56
-        ax2.annotate(
-            "", xy=(p1_tps - 1.2, p1_aime - 0.75), xytext=(359.5, 66.35),
-            arrowprops=dict(arrowstyle="-|>,head_length=0.58,head_width=0.34", color=C_GREEN, lw=2.2),
-            zorder=7,
-        )
-        ax2.text(
-            396.5, 73.6,
-            f"+{gain_p1:.2f}% AIME\n& 1.08× Faster!",
-            ha="center", va="center", fontsize=8.3, fontweight="bold", color="#065F46",
-            bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C_GREEN, lw=1.1), zorder=9,
-        )
-
-    p3_m = next((t for t in fl_pts if "P=3" in t[3]), None)
-    p2_m = next((t for t in fl_pts if "P=2" in t[3]), None)
-    p1_m = next((t for t in fl_pts if "P=1" in t[3]), None)
-    box_lines = ["Post-Fix B300 Frontier (1,040 Rollouts/pt):"]
-    if p2_m is not None:
-        box_lines.append(f"• Loop-2D P=2: {p2_m[1]:.2f}% AIME ({p2_m[2]:.2f}% Pooled) > Stock P=3 at 1.29× TPS")
-    if p3_m is not None:
-        p3_cmp = "> Stock P=4 at 1.20× TPS" if p3_m[1] > 87.22 else "τ² 86.69% > Stock P=4"
-        box_lines.append(f"• Loop-2D P=3: {p3_m[1]:.2f}% AIME ({p3_m[2]:.2f}% Pooled) {p3_cmp}")
-    if p1_m is not None:
-        box_lines.append(f"• Loop-2D P=1: {p1_m[1]:.2f}% AIME ({p1_m[2]:.2f}% Pooled) @ 387.0 tok/s (1.08× TPS)")
-    ax2.text(
-        180.0, 64.0,
-        "\n".join(box_lines),
-        ha="left", va="bottom", fontsize=7.9, color=C_TEXT,
-        bbox=dict(boxstyle="round,pad=0.36", fc="#ECFDF5", ec=C_GREEN, lw=1.0), zorder=7,
+    ax2.errorbar(
+        [t[0] for t in stock_b300], [t[1] for t in stock_b300],
+        yerr=[_se_pct(t[1], 720) for t in stock_b300],
+        fmt="--o", color=C_STOCK, lw=2.4, ms=8.5, capsize=3.0, elinewidth=1.0,
+        markerfacecolor="#FFFFFF", markeredgewidth=2.1, zorder=4,
     )
 
-    ax2.set_title("(B) This Cluster: NVIDIA B300 (SM100) Frontier (AIME 24/25/26 Mean %)", pad=11, color=C_TEXT)
-    ax2.set_xlabel("Day-0 vLLM Single-Stream Throughput on NVIDIA B300 (tok/s, Faster →)")
-    ax2.set_ylabel("AIME 24 / 25 / 26 Mean Accuracy (%)")
-    ax2.set_xlim(176.0, 434.0)
-    ax2.set_ylim(62.5, 93.2)
+    uni_b300 = sorted(
+        [(B300_TPS_UNIFIED[p_i], unified_pts[p_i][0], unified_pts[p_i][1], p_i) for p_i in unified_pts],
+        key=lambda t: t[0],
+    )
+    if uni_b300:
+        ax2.errorbar(
+            [t[0] for t in uni_b300], [t[1] for t in uni_b300],
+            yerr=[_se_pct(t[1], 720) for t in uni_b300],
+            fmt="-s", color=C_GREEN, lw=3.0, ms=9.2, capsize=3.2, elinewidth=1.1,
+            markerfacecolor=C_GREEN, markeredgecolor="#FFFFFF", markeredgewidth=1.2, zorder=7,
+        )
 
-    # ---- Explicit 5-Entry Framed Legend Box Above Both Subplots ----
+    # Collision-free normalized label placement for Panel B
+    xlo, xhi = 160.0, 418.0
+    ylo, yhi = 61.8, 94.2
+    xspan, yspan = xhi - xlo, yhi - ylo
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    all_pts_n = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _, _ in stock_b300 + uni_b300]
+    segs_n: list[tuple[float, float, float, float]] = []
+    for curve in (stock_b300, uni_b300):
+        for a, b in zip(curve, curve[1:]):
+            segs_n.append(((a[0] - xlo) / xspan, (a[1] - ylo) / yspan, (b[0] - xlo) / xspan, (b[1] - ylo) / yspan))
+
+    def _pick_b2(xn: float, yn: float, bw: float, bh: float, cands: list[tuple[float, float]]) -> tuple[float, float]:
+        best_xy = (xn, yn)
+        best_pen = 1e18
+        for dx, dy in cands:
+            cx = min(max(xn + dx, bw * 0.54), 1.0 - bw * 0.54)
+            cy = min(max(yn + dy, bh * 0.56), 1.0 - bh * 0.56)
+            b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
+            pen = 0.0
+            for p0, p1, p2, p3 in placed_boxes:
+                ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.025)
+                oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.025)
+                if ox > 0 and oy > 0:
+                    pen += 50000.0 * ox * oy
+            for px, py in all_pts_n:
+                if (b0 - 0.025) <= px <= (b2 + 0.025) and (b1 - 0.035) <= py <= (b3 + 0.035):
+                    pen += 8000.0
+            for sx1, sy1, sx2, sy2 in segs_n:
+                for ts in (0.2, 0.4, 0.6, 0.8):
+                    qx, qy = sx1 + ts * (sx2 - sx1), sy1 + ts * (sy2 - sy1)
+                    if (b0 - 0.012) <= qx <= (b2 + 0.012) and (b1 - 0.016) <= qy <= (b3 + 0.016):
+                        pen += 1500.0
+            pen += ((cx - (xn + dx)) ** 2 + (cy - (yn + dy)) ** 2) * 25.0
+            if pen < best_pen:
+                best_pen = pen
+                best_xy = (cx, cy)
+        placed_boxes.append((best_xy[0] - bw / 2, best_xy[1] - bh / 2, best_xy[0] + bw / 2, best_xy[1] + bh / 2))
+        return xlo + best_xy[0] * xspan, ylo + best_xy[1] * yspan
+
+    # Reserve bottom-left summary box in Panel B so annotations never collide with it
+    placed_boxes.append((0.02, 0.03, 0.55, 0.30))
+
+    st_cands = {
+        4: [(0.05, -0.15), (0.12, -0.13), (-0.02, -0.17)],
+        3: [(0.03, -0.15), (0.11, -0.14), (-0.06, -0.16)],
+        2: [(0.02, -0.16), (-0.08, -0.16), (0.09, -0.14)],
+        1: [(-0.04, -0.11), (-0.12, 0.04), (0.04, 0.11)],
+    }
+    for tps, aime_v, _, p_i in stock_b300:
+        xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
+        tx, ty = _pick_b2(xn, yn, bw=0.19, bh=0.105, cands=st_cands[p_i])
+        ax2.annotate(
+            f"Stock P={p_i}\n({tps:.1f}, {aime_v:.2f}%)",
+            xy=(tps, aime_v), xytext=(tx, ty),
+            ha="center", va="center", fontsize=8.4, fontweight="bold", color=C_STOCK,
+            arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.1, shrinkA=2, shrinkB=5), zorder=5,
+        )
+
+    uni_cands = {
+        4: [(0.04, 0.12), (0.14, 0.11), (0.01, -0.15)],
+        3: [(0.02, 0.13), (-0.10, 0.12), (0.12, 0.12)],
+        2: [(-0.02, 0.13), (0.10, 0.12), (-0.13, 0.11)],
+        1: [(-0.05, 0.15), (-0.16, 0.12), (0.02, 0.16)],
+    }
+    for tps, aime_v, pool_v, p_i in uni_b300:
+        xn, yn = (tps - xlo) / xspan, (aime_v - ylo) / yspan
+        tx, ty = _pick_b2(xn, yn, bw=0.255, bh=0.13, cands=uni_cands[p_i])
+        ax2.annotate(
+            f"Unified 2D P={p_i}\n{aime_v:.2f}% AIME ({pool_v:.2f}% Pool)\n@ {tps:.1f} tok/s",
+            xy=(tps, aime_v), xytext=(tx, ty),
+            ha="center", va="center", fontsize=8.1, fontweight="bold", color=C_GREEN_DARK,
+            bbox=dict(boxstyle="round,pad=0.22", fc="#ECFDF5", ec=C_GREEN, lw=1.1),
+            arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.25, shrinkA=2, shrinkB=5), zorder=9,
+        )
+
+    ax2.text(
+        166.0, 62.9,
+        "Paired Same-GPU B300 Speed (a1 GPU 0, 5-Trial Median):\n"
+        "• Stock P=1..4: 383.2* / 356.6 / 256.4 / 200.4 tok/s\n"
+        "• Unified 2D P=1..4: 365.3 / 304.1 / 225.2 / 179.1 tok/s\n"
+        "  (*Stock P=1: 383.2 pre-EOS; 358.4 post-EOS ignore_eos)\n"
+        "• Unified P=2 runs 1.19× faster than Stock P=3 (+0 B KV)",
+        ha="left", va="bottom", fontsize=8.0, color=C_TEXT,
+        bbox=dict(boxstyle="round,pad=0.34", fc="#F8FAFC", ec="#CBD5E1", lw=1.0), zorder=7,
+    )
+
+    ax2.set_title("(B) Paired Same-GPU B300 Frontier (Single Any-P Checkpoint, ±1 SE)", pad=10, color=C_TEXT)
+    ax2.set_xlabel("Same-GPU B300 Day-0 vLLM Decode Throughput (tok/s, Faster →)")
+    ax2.set_ylabel("AIME Mean Accuracy (%)")
+    ax2.set_xlim(xlo, xhi)
+    ax2.set_ylim(ylo, yhi)
+
     legend_handles = [
-        Line2D([0], [0], color=C_BLUE, lw=3.0, marker="o", ms=8.5,
-               label="Prior H200 Verified: Loop-2D Pareto Frontier (P = 1..3)"),
-        Line2D([0], [0], color=C_GREEN, lw=3.0, marker="*", ms=12.0,
-               label="B300 Live: Loop-2D Flagship Frontier (16K Blend + HidDistill)"),
-        Line2D([0], [0], color="none", marker="D", markerfacecolor=C_TEAL, markeredgecolor="#FFFFFF", ms=8.2,
-               label="Loop-2D Core-Only Minimal (96–672 B Scalars, PF = 1)"),
-        Line2D([0], [0], color=C_STOCK, lw=2.4, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=2.0, ms=8.2,
-               label="Untouched Official Stock TML-d24-varloop (P = 1..4)"),
+        Line2D([0], [0], color=C_STOCK, lw=2.3, ls="--", marker="o", markerfacecolor="#FFFFFF", markeredgewidth=2.0, ms=8.0,
+               label="Untouched Official Stock TML-d24-varloop (1 Checkpoint Serving P = 1, 2, 3, 4)"),
+        Line2D([0], [0], color=C_BLUE, lw=2.8, marker="o", ms=8.5,
+               label="Prior H200 Loop-2D Reference Frontier (Panel A)"),
+        Line2D([0], [0], color=C_GREEN, lw=3.0, marker="s", ms=8.8,
+               label=f"Unified Any-P VarLoop-2D on B300 (1 Single Checkpoint: {ckpt_tag}, Serving P = 1, 2, 3, 4)"),
     ]
     fig.legend(
         handles=legend_handles,
-        loc="upper center", bbox_to_anchor=(0.518, 0.892), ncol=2,
+        loc="upper center", bbox_to_anchor=(0.515, 0.890), ncol=2,
         frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1",
-        fontsize=9.4, columnspacing=2.0, handletextpad=0.6, borderpad=0.65,
+        fontsize=9.1, columnspacing=1.6, handletextpad=0.6, borderpad=0.55,
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -365,16 +343,17 @@ def generate_pareto_fig1(out_png: Path, out_pdf: Path | None = None, runs_dir: P
         out_pdf.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out_pdf, bbox_inches="tight")
     plt.close(fig)
-    print(f"[plot_b300_pareto_fig1] Saved {out_png}" + (f" and {out_pdf}" if out_pdf else ""))
+    print(f"[plot_b300_pareto_fig1] Saved {out_png} (unified_prefix={chosen_prefix})")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-png", type=Path, default=Path("assets/fig0_b300_pareto_frontier.png"))
-    ap.add_argument("--out-pdf", type=Path, default=Path("assets/fig0_b300_pareto_frontier.pdf"))
-    ap.add_argument("--runs-dir", type=Path, default=None)
+    ap.add_argument("--out-png", type=Path, default=Path("figures/fig0_b300_pareto_frontier.png"))
+    ap.add_argument("--out-pdf", type=Path, default=Path("figures/fig0_b300_pareto_frontier.pdf"))
+    ap.add_argument("--runs-dir", type=Path, default=Path("/dev/shm/loop2d/runs"))
+    ap.add_argument("--unified-prefix", type=str, default="")
     args = ap.parse_args()
-    generate_pareto_fig1(args.out_png, args.out_pdf, args.runs_dir)
+    generate_pareto_fig1(args.out_png, args.out_pdf, args.runs_dir if args.runs_dir.is_dir() else None, args.unified_prefix)
 
 
 if __name__ == "__main__":
