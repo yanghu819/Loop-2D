@@ -803,10 +803,11 @@ def main() -> None:
         step_lp = elastic_list[step % len(elastic_list)] if elastic_list else max_loop_passes
         if wrap.m.has_carry:
             if elastic_list:
-                eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
-                if step_lp >= 4 and train_ds.seq_len >= 32768:
-                    eff_bp = 1
+                if train_ds.seq_len >= 32768:
+                    eff_k = 5 if step_lp == 1 else (3 if step_lp >= 3 else 4)
+                    eff_bp = 2 if step_lp <= 2 else 1
                 else:
+                    eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
                     eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
             else:
                 eff_k, eff_bp = args.passes, args.backprop_last
@@ -831,6 +832,8 @@ def main() -> None:
         if opt_extra is not None:
             opt_extra.zero_grad(set_to_none=True)
 
+        if elastic_list and step > 0:
+            torch.cuda.empty_cache()
         step_loss = 0.0
         for ga in range(grad_accum):
             base_off = step * args.global_seqs_per_step + ga * (world * micro_seqs) + rank * micro_seqs
