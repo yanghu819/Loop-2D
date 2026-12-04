@@ -485,6 +485,7 @@ def main() -> None:
     p.add_argument("--deep-pass-pure-kl", action="store_true", help="Override distill_kl_alpha and zero distill_hid_beta on step_lp >= 3 steps to eliminate deep-loop SFT forgetting")
     p.add_argument("--deep-pass-kl-alpha", type=float, default=0.65, help="Teacher KL weight on step_lp >= 3 when --deep-pass-pure-kl is set")
     p.add_argument("--deep-ws-clamp", type=str, default="0.40,0.22", help="Comma-separated max abs g_h_msg0 clamp for P=3,P=4 under --clean-deep-passes (set '0,0' to hard-zero)")
+    p.add_argument("--ws-p1-only", action="store_true", help="Lock g_h_msg0=0 and g_h_msg0_pool=0 for all P >= 2 in --per-pass-scalars so ws_bank activates ONLY at P=1")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -854,7 +855,11 @@ def main() -> None:
                 for gk in ("g_h_core_att", "g_h_core_mlp", "g_h_msg_pool", "g_h_msg0", "g_h_msg0_pool"):
                     if gk in bank and bank[gk].shape[0] >= 12:
                         bank[gk][[5, 11]] = 0.0
-            if args.clean_deep_passes and lp_val >= 3:
+            if args.ws_p1_only and lp_val >= 2:
+                for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                    if mk in bank:
+                        bank[mk].zero_()
+            elif args.clean_deep_passes and lp_val >= 3:
                 c_lim = ws_clamps[min(lp_val - 3, len(ws_clamps) - 1)] if ws_clamps else 0.0
                 if c_lim <= 0.0:
                     for mk in ("g_h_msg0", "g_h_msg0_pool"):
@@ -929,8 +934,11 @@ def main() -> None:
         if wrap.m.has_carry:
             if elastic_list:
                 if train_ds.seq_len >= 24576:
-                    eff_k = 5 if step_lp == 1 else (3 if step_lp >= 3 else 4)
-                    eff_bp = min(args.backprop_last, 2) if step_lp <= 2 else 1
+                    if args.ws_p1_only and step_lp >= 2:
+                        eff_k, eff_bp = 3, 1
+                    else:
+                        eff_k = 5 if step_lp == 1 else (3 if step_lp >= 3 else 4)
+                        eff_bp = min(args.backprop_last, 2) if step_lp <= 2 else 1
                 else:
                     eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
                     eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
@@ -1020,7 +1028,11 @@ def main() -> None:
                 for gk in ("g_h_core_att", "g_h_core_mlp", "g_h_msg_pool", "g_h_msg0", "g_h_msg0_pool"):
                     if gk in cur_bank and cur_bank[gk].grad is not None and cur_bank[gk].grad.shape[0] >= 12:
                         cur_bank[gk].grad[[5, 11]] = 0.0
-            if args.clean_deep_passes and step_lp >= 3:
+            if args.ws_p1_only and step_lp >= 2:
+                for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                    if mk in cur_bank and cur_bank[mk].grad is not None:
+                        cur_bank[mk].grad.zero_()
+            elif args.clean_deep_passes and step_lp >= 3:
                 c_lim_g = ws_clamps[min(step_lp - 3, len(ws_clamps) - 1)] if ws_clamps else 0.0
                 if c_lim_g <= 0.0:
                     for mk in ("g_h_msg0", "g_h_msg0_pool"):
@@ -1097,6 +1109,8 @@ def main() -> None:
             tag = "final" if step_1 == total_steps else f"step{step_1}"
             by_pass_export = None
             if pass_banks:
+                if max_loop_passes in pass_banks:
+                    _load_bank_into_model_(max_loop_passes)
                 by_pass_export = {
                     str(lp): wrap.m.export_extra_state_dict(
                         {bk: bp.detach().float().cpu().contiguous() for bk, bp in pass_banks[lp].items()}

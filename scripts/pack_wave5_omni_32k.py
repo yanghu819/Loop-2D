@@ -286,6 +286,9 @@ def main() -> None:
     ap.add_argument("--abstention-tool-mult", type=int, default=1, help="Multiplier cap on json_tool=False clarification turns")
     ap.add_argument("--recall-mult", type=int, default=3, help="Oversample multiplier on ultralong_recall (512K MRCR)")
     ap.add_argument("--coding-mult", type=int, default=4, help="Oversample multiplier on v5_coding_t4 (SWE-bench)")
+    ap.add_argument("--math-mult", type=int, default=1, help="Oversample multiplier on native on-policy math/openthoughts reasoning")
+    ap.add_argument("--stem-mult", type=int, default=2, help="Oversample multiplier on v5_stem_t4 (131K GPQA-Diamond)")
+    ap.add_argument("--graph-mult", type=int, default=2, help="Oversample multiplier on ultralong_graph (256K GraphWalks)")
     ap.add_argument("--pure-onpolicy", action="store_true", help="Exclude off-policy sft_* teacher traces while keeping native Stock on-policy rollouts")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--threads", type=int, default=16)
@@ -401,13 +404,19 @@ def main() -> None:
                 candidates.append((rid, "tool", f"v3_p3/{sub}", tool_kind, pre, suf))
 
     if args.t4_math_dir is not None and args.t4_math_dir.is_dir() and args.max_math_docs > 0:
-        t4_math = unpack_clean_t4_math(args.t4_math_dir, args.max_math_docs, args.seed)
-        for rid, pil, pre, suf in t4_math:
-            if len(pre) + len(suf) <= args.seq_len:
-                sig = (tuple(pre[-96:]), tuple(suf))
-                if sig not in seen_rollout_sigs:
-                    seen_rollout_sigs.add(sig)
-                    candidates.append((rid, pil, "native_t4_onpolicy", "none", pre, suf))
+        if args.pure_onpolicy:
+            print(
+                f"[wave5-omni] --pure-onpolicy active: skipping --t4-math-dir {args.t4_math_dir} (contains mixed sft_verified rows); using native jsonl math pillars.",
+                flush=True,
+            )
+        else:
+            t4_math = unpack_clean_t4_math(args.t4_math_dir, args.max_math_docs, args.seed)
+            for rid, pil, pre, suf in t4_math:
+                if len(pre) + len(suf) <= args.seq_len:
+                    sig = (tuple(pre[-96:]), tuple(suf))
+                    if sig not in seen_rollout_sigs:
+                        seen_rollout_sigs.add(sig)
+                        candidates.append((rid, pil, "native_t4_onpolicy", "none", pre, suf))
 
     print(
         f"[wave5-omni] Auditing 13-gram decontamination & foreign-R1/XML absence across {len(candidates):,} unique docs "
@@ -474,9 +483,9 @@ def main() -> None:
 
     pillar_mult_map = {
         "ultralong_recall": args.recall_mult,  # 16.5K-32.7K 8-12 needle verbatim recall (512K MRCR v2)
-        "v5_stem_t4": 2,                       # 131K GPQA-Diamond STEM reasoning
+        "v5_stem_t4": args.stem_mult,          # 131K GPQA-Diamond STEM reasoning
         "v5_coding_t4": args.coding_mult,      # Oversampled SWE-bench / repository coding reasoning
-        "ultralong_graph": 2,                  # 256K GraphWalks BFS traversal
+        "ultralong_graph": args.graph_mult,    # 256K GraphWalks BFS traversal
         "v5_longdoc_t4": 1,                    # 16K-32.7K long-document synthesis
         "procedural": 1,                       # Multi-constraint procedural & verbatim recall
         "t4_math": 1,                          # Balanced Stock P=4 math rollouts (--max-math-docs)
@@ -498,6 +507,8 @@ def main() -> None:
     for rid, pil, sub, tool_kind, pre, suf in train_unique:
         if pil.startswith("tool"):
             m = tool_kind_mult_map.get(tool_kind, args.json_tool_mult)
+        elif pil == "reason" and ("openthoughts" in sub.lower() or sub == "teacher"):
+            m = args.math_mult
         else:
             m = pillar_mult_map.get(pil, 1)
         if m <= 0:
