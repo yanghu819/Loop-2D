@@ -95,6 +95,7 @@ def _resolve_single_unified_math(
         [requested_prefix]
         if requested_prefix
         else [
+            "eval_b300_unified_v7",
             "eval_b300_unified_v6",
             "eval_b300_wave6_zero_forget",
             "eval_b300_w5_agentic",

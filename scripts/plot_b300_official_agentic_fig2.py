@@ -151,6 +151,10 @@ def resolve_single_unified_family(
     """Load evaluations strictly belonging to ONE single unified Any-P checkpoint family."""
     families: list[tuple[str, dict[int, tuple[str, ...]]]] = [
         (
+            "b300_unified_anyp_v7",
+            {p: (f"b300_unified_v7_p{p}_pf3", f"b300_unified_v7_p{p}_pf2") for p in (1, 2, 3, 4)},
+        ),
+        (
             "b300_unified_anyp_v6",
             {p: (f"b300_unified_v6_p{p}_pf3", f"b300_unified_v6_p{p}_pf2") for p in (1, 2, 3, 4)},
         ),
@@ -215,7 +219,7 @@ def generate_fig2(
         ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
         ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 104.5)),
         ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (31.0, 56.5)),
-        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 94.5)),
+        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 98.5)),
         ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 89.5)),
     ]
 
