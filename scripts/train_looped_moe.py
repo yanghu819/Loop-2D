@@ -447,6 +447,7 @@ def main() -> None:
     p.add_argument("--freeze-moe-experts", action="store_true", help="Freeze sparse MoE expert matrices while training all exact-BF16 Attention/Router/MessageGate/Norm/Query/2D-AttnRes weights")
     p.add_argument("--freeze-global-attn", action="store_true", help="Freeze Global Full-Attention layers' self_attn, {q,k,v}_input_layernorm, and attention_input to preserve 256K-512K multi-needle QK sharpness")
     p.add_argument("--freeze-attnres-global", action="store_true", help="Also freeze mlp_input/final_input AttnRes queries on Global Full-Attention layers")
+    p.add_argument("--lock-global-carry", action="store_true", help="Keep Core Global-Attention carry gates (g_h_core_att, g_h_msg_pool[...,:3], g_h_msg0[:,:3]) locked at 0")
     p.add_argument("--lr-gate-router", type=float, default=0.0, help="Optional dedicated LR for Core MessageGates (28.3M) + MoE TopKRouter gates (7.1M)")
     p.add_argument("--elastic-passes", type=str, default="", help="Comma-separated elastic loop depths per step, e.g. '1,2,3' or '1,1,2,3'")
     args = p.parse_args()
@@ -587,6 +588,34 @@ def main() -> None:
             if cname in ("g_h_pre_att", "g_h_pre_mlp"):
                 param.data.zero_()
                 param.requires_grad_(False)
+    if args.lock_global_carry and wrap.m.has_carry:
+        c_globs = [
+            i - wrap.m.loop_start
+            for i in range(wrap.m.loop_start, wrap.m.loop_end)
+            if not cfg.is_sliding_layer(i)
+        ]
+        if c_globs:
+            for raw_name, param in wrap.named_parameters():
+                cname = wrapped_to_clean_key(raw_name)
+                if cname == "g_h_core_att":
+                    param.data[c_globs] = 0.0
+                    param.register_hook(
+                        lambda g, idx=c_globs: g.index_fill(0, torch.tensor(idx, device=g.device), 0.0)
+                    )
+                elif cname == "g_h_msg_pool":
+                    param.data[c_globs, :, :3] = 0.0
+                    def _mp_hook(g: torch.Tensor, idx: list[int] = c_globs) -> torch.Tensor:
+                        out_g = g.clone()
+                        out_g[idx, :, :3] = 0.0
+                        return out_g
+                    param.register_hook(_mp_hook)
+                elif cname in ("g_h_msg0", "g_h_msg0_pool"):
+                    param.data[c_globs, :3] = 0.0
+                    def _m0_hook(g: torch.Tensor, idx: list[int] = c_globs) -> torch.Tensor:
+                        out_g = g.clone()
+                        out_g[idx, :3] = 0.0
+                        return out_g
+                    param.register_hook(_m0_hook)
     if dist.is_initialized():
         dist.barrier()
     if is_main(rank):

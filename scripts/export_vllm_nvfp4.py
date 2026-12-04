@@ -119,7 +119,21 @@ def convert_hf_dir_to_nvfp4(
                 t = merged
             else:
                 raise AssertionError(f"Shape mismatch {off_k}: {t.shape} vs {dst_t.shape}")
-        if dst_t.dtype == torch.float32 and t.dtype == torch.bfloat16 and torch.equal(t.cpu(), dst_t.to(torch.bfloat16)):
+        if dst_t.dtype == torch.float32:
+            t_f32 = t.float().cpu()
+            dst_cpu = dst_t.cpu()
+            t_bf16_f32 = t.to(torch.bfloat16).float().cpu()
+            unchanged = (t_f32 == dst_cpu) | (
+                (t_f32 == t_bf16_f32) & (t_bf16_f32 == dst_cpu.to(torch.bfloat16).float())
+            )
+            if bool(unchanged.all()):
+                if hf_k:
+                    mapped_hf.add(hf_k)
+                return
+            if bool(unchanged.any()):
+                t_f32 = torch.where(unchanged, dst_cpu, t_f32)
+            tensors[off_k] = t_f32.contiguous()
+            updated += 1
             if hf_k:
                 mapped_hf.add(hf_k)
             return

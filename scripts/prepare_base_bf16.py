@@ -66,7 +66,8 @@ def materialize_bf16(src_dir: Path, out_dir: Path, max_shard_bytes: int = 5_000_
     total_bytes = 0
 
     for k in sorted(sd.keys()):
-        t_cpu = sd[k].detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+        tgt_dt = torch.float32 if sd[k].dtype == torch.float32 else torch.bfloat16
+        t_cpu = sd[k].detach().to(dtype=tgt_dt, device="cpu").contiguous()
         nbytes = t_cpu.numel() * t_cpu.element_size()
         if cur_shard and (cur_bytes + nbytes > max_shard_bytes):
             shards.append(cur_shard)
