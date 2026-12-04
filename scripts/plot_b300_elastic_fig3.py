@@ -251,6 +251,8 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
         for p in sorted(elastic_pts.keys()):
             am, pv, amc_v = elastic_pts[p]
             diff = am - stock_def[p][0]
+            if abs(diff) < 0.005:
+                diff = 0.0
             if p == 4 and amc_v >= 99.99:
                 summary_lines.append(f"• P=4: {am:.2f}% AIME (AIME24 90.42%, AMC23 100%!) | {pv:.2f}% Pooled")
             else:
