@@ -154,6 +154,184 @@ def register_vllm_plugin() -> bool:
     )
 
     @triton.jit
+    def _sconv_attn_res_2d_kernel(
+        XPtr,
+        CachePtr,
+        ConvWPtr,
+        ConvOutPtr,
+        ResPtr,
+        AddendPtr,
+        PosPtr,
+        SeqIdxPtr,
+        SlotPtr,
+        BTPtr,
+        QStartPtr,
+        Stack,
+        Last,
+        HPrev,
+        GammaH,
+        QueryPtr,
+        NormW,
+        Out,
+        stride_x,
+        stride_c_blk,
+        stride_c_h,
+        stride_c_n,
+        stride_w0,
+        stride_w1,
+        stride_bt,
+        max_blocks,
+        N,
+        conv_scale,
+        stride_s,
+        T,
+        eps,
+        norm_eps,
+        LOG_NV,
+        STREAM_OFF: tl.constexpr,
+        STREAM_W: tl.constexpr,
+        H_CACHE: tl.constexpr,
+        D: tl.constexpr,
+        HAS_RES: tl.constexpr,
+        HAS_ADDEND: tl.constexpr,
+        CONV_IS_ADDEND: tl.constexpr,
+        N_STACK: tl.constexpr,
+        HAS_CARRY: tl.constexpr,
+        NORMALIZE: tl.constexpr,
+        APPLY_NORM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_GDC_LAUNCH: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_D)
+        mask = cols < D
+        slot = tl.load(SlotPtr + t)
+        valid = slot >= 0
+        pos = tl.load(PosPtr + t)
+        req = tl.load(SeqIdxPtr + t)
+        qstart = tl.load(QStartPtr + t)
+        cache_col = tl.minimum(cols // STREAM_W, H_CACHE - 1) * stride_c_h + STREAM_OFF + (cols % STREAM_W)
+
+        # Preload historical cached conv taps before waiting on the producer of X (PDL).
+        src0 = pos - 3
+        cached0_flag = valid & (src0 >= 0) & (t - 3 < qstart)
+        safe0 = tl.maximum(src0, 0)
+        blk0 = tl.load(BTPtr + req * stride_bt + tl.minimum(safe0 // N, max_blocks - 1), mask=cached0_flag, other=0).to(tl.int64)
+        ctap0 = tl.load(CachePtr + blk0 * stride_c_blk + (safe0 % N) * stride_c_n + cache_col, mask=mask & cached0_flag, other=0.0).to(tl.float32)
+
+        src1 = pos - 2
+        cached1_flag = valid & (src1 >= 0) & (t - 2 < qstart)
+        safe1 = tl.maximum(src1, 0)
+        blk1 = tl.load(BTPtr + req * stride_bt + tl.minimum(safe1 // N, max_blocks - 1), mask=cached1_flag, other=0).to(tl.int64)
+        ctap1 = tl.load(CachePtr + blk1 * stride_c_blk + (safe1 % N) * stride_c_n + cache_col, mask=mask & cached1_flag, other=0.0).to(tl.float32)
+
+        src2 = pos - 1
+        cached2_flag = valid & (src2 >= 0) & (t - 1 < qstart)
+        safe2 = tl.maximum(src2, 0)
+        blk2 = tl.load(BTPtr + req * stride_bt + tl.minimum(safe2 // N, max_blocks - 1), mask=cached2_flag, other=0).to(tl.int64)
+        ctap2 = tl.load(CachePtr + blk2 * stride_c_blk + (safe2 % N) * stride_c_n + cache_col, mask=mask & cached2_flag, other=0.0).to(tl.float32)
+
+        src3 = pos
+        cached3_flag = valid & (src3 >= 0) & (t < qstart)
+        safe3 = tl.maximum(src3, 0)
+        blk3 = tl.load(BTPtr + req * stride_bt + tl.minimum(safe3 // N, max_blocks - 1), mask=cached3_flag, other=0).to(tl.int64)
+        ctap3 = tl.load(CachePtr + blk3 * stride_c_blk + (safe3 % N) * stride_c_n + cache_col, mask=mask & cached3_flag, other=0.0).to(tl.float32)
+
+        tl.extra.cuda.gdc_wait()
+        c_dtype = CachePtr.dtype.element_ty
+        cur = tl.load(XPtr + t * stride_x + cols, mask=mask, other=0.0).to(c_dtype)
+        safe_slot = tl.maximum(slot, 0)
+        dst = CachePtr + (safe_slot // N) * stride_c_blk + (safe_slot % N) * stride_c_n + cache_col
+        tl.store(dst, cur, mask=mask & valid)
+
+        acc_c = tl.zeros((BLOCK_D,), tl.float32)
+        for k in tl.static_range(4):
+            lag = 3 - k
+            src_k = pos - lag
+            row_k = t - lag
+            in_win = valid & (src_k >= 0)
+            intra = in_win & (row_k >= qstart)
+            xt = tl.load(XPtr + tl.maximum(row_k, 0) * stride_x + cols, mask=mask & intra, other=0.0).to(c_dtype).to(tl.float32)
+            if k == 0:
+                xt += ctap0
+            elif k == 1:
+                xt += ctap1
+            elif k == 2:
+                xt += ctap2
+            else:
+                xt += ctap3
+            wk = tl.load(ConvWPtr + cols * stride_w0 + k * stride_w1, mask=mask, other=0.0).to(c_dtype).to(tl.float32)
+            acc_c = tl.fma(xt, wk, acc_c)
+
+        y_conv = ((acc_c + cur.to(tl.float32)) * conv_scale).to(ConvOutPtr.dtype.element_ty)
+        if HAS_ADDEND:
+            racc = tl.load(AddendPtr + t * D + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_RES:
+                racc = tl.load(ResPtr + t * D + cols, mask=mask, other=0.0).to(tl.float32) + racc
+            y_conv = (racc + y_conv.to(tl.float32)).to(ConvOutPtr.dtype.element_ty)
+        tl.store(ConvOutPtr + t * D + cols, y_conv, mask=mask)
+        y_f32 = y_conv.to(tl.float32)
+
+        row_off = t * D
+        n_idx = tl.arange(0, BLOCK_N)
+        q = tl.load(QueryPtr + cols, mask=mask, other=0.0)
+
+        logits = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+        inv_rms = tl.zeros((BLOCK_N,), tl.float32)
+        for n in tl.static_range(N_STACK + 1):
+            if n < N_STACK:
+                x_src = tl.load(Stack + n * stride_s + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            elif CONV_IS_ADDEND:
+                x_src = tl.load(Last + row_off + cols, mask=mask, other=0.0).to(tl.float32) + y_f32
+            else:
+                x_src = y_f32
+            rstd = rsqrt(tl.fma(tl.sum(x_src * x_src), 1.0 / D, eps))
+            inv_rms = tl.where(n_idx == n, rstd, inv_rms)
+            logits = tl.where(n_idx == n, tl.sum(q * x_src) * rstd, logits)
+
+        m_v = tl.max(logits)
+        probs_raw = tldevice.exp(logits - m_v)
+        sum_v = tl.sum(probs_raw)
+        inv_sum = tl.div_rn(1.0, sum_v)
+        probs = probs_raw * inv_rms if NORMALIZE else probs_raw
+
+        acc = tl.zeros((BLOCK_D,), tl.float32)
+        for n in tl.static_range(N_STACK + 1):
+            p = tl.sum(tl.where(n_idx == n, probs, 0.0))
+            if n < N_STACK:
+                x_src = tl.load(Stack + n * stride_s + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            elif CONV_IS_ADDEND:
+                x_src = tl.load(Last + row_off + cols, mask=mask, other=0.0).to(tl.float32) + y_f32
+            else:
+                x_src = y_f32
+            acc = tl.fma(p, x_src, acc)
+        acc = acc * inv_sum
+
+        if HAS_CARRY:
+            hv = tl.load(HPrev + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+            h_msq = tl.sum(hv * hv) * (1.0 / D)
+            valid_h = tl.where(h_msq > 1e-12, 1.0, 0.0)
+            h_rstd = rsqrt(h_msq + eps) * valid_h
+            logit_h = tl.sum(q * hv) * h_rstd
+            ref_v = (m_v + tldevice.log(sum_v)) - LOG_NV
+            diff_h = tl.minimum(tl.maximum(logit_h - ref_v, -15.0), 15.0)
+            ratio_h = tldevice.exp(diff_h) * valid_h
+            gh = tl.load(GammaH).to(tl.float32)
+            denom = 1.0 + tl.abs(gh) * ratio_h
+            inv_denom = tl.div_rn(1.0, denom)
+            alpha_h_rstd = (gh * ratio_h * inv_denom) * h_rstd
+            acc = acc * inv_denom + alpha_h_rstd * hv
+
+        if APPLY_NORM:
+            out_rstd = rsqrt(tl.div_rn(tl.sum(acc * acc), D) + norm_eps)
+            w = tl.load(NormW + cols, mask=mask, other=0.0).to(tl.float32)
+            acc = acc * out_rstd * w
+        tl.store(Out + row_off + cols, acc.to(Out.dtype.element_ty), mask=mask)
+        if HAS_GDC_LAUNCH:
+            tl.extra.cuda.gdc_launch_dependents()
+
+    @triton.jit
     def _attn_res_2d_row_kernel(
         Stack,
         Last,
@@ -548,90 +726,16 @@ def register_vllm_plugin() -> bool:
         if HAS_GDC_LAUNCH:
             tl.extra.cuda.gdc_launch_dependents()
 
-    @triton.jit
-    def _ws_up_mix_norm_sm90_pdl_kernel(
-        Dest,
-        Message,
-        Hidden,
-        Up,
-        WsGate,
-        ValidOrPosPtr,
-        XBuf,
-        SumSqBuf,
-        CntBuf,
-        NormW,
-        Out,
-        stride_dest_s,
-        stride_w_s,
-        T,
-        norm_eps,
-        USE_POS_VALID: tl.constexpr,
-        HAS_WS_GATE: tl.constexpr,
-        R: tl.constexpr,
-        D: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        M_BLOCKS: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-        HAS_GDC_LAUNCH: tl.constexpr,
-    ):
-        tl.extra.cuda.gdc_wait()
-        st_id = tl.program_id(0).to(tl.int64)
-        pid_m = tl.program_id(1).to(tl.int64)
-        s = st_id // T
-        t = st_id % T
-        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        m_mask = m_offs < D
-        r_offs = tl.arange(0, R)
-        hf = tl.load(Hidden + st_id * R + r_offs).to(tl.float32)
-        up_base = Up + s * (2 * D * R)
-        ug = tl.load(up_base + m_offs[:, None] * R + r_offs[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
-        uf = tl.load(up_base + (D + m_offs[:, None]) * R + r_offs[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
-        g_raw = tl.sum(ug * hf[None, :], axis=1)
-        f_raw = tl.sum(uf * hf[None, :], axis=1)
-        if HAS_WS_GATE:
-            if USE_POS_VALID:
-                v_t = tl.where(tl.load(ValidOrPosPtr + t) > 0, 1.0, 0.0)
-            else:
-                v_t = tl.load(ValidOrPosPtr + t).to(tl.float32)
-            gs = tl.load(WsGate + s).to(tl.float32) * v_t
-        else:
-            gs = 1.0
-        gain = tldevice.tanh(g_raw) * gs
-        forget = tldevice.tanh(f_raw) * gs
-        dv = tl.load(Dest + s * stride_dest_s + t * D + m_offs, mask=m_mask, other=0.0).to(tl.float32)
-        mv = tl.load(Message + st_id * D + m_offs, mask=m_mask, other=0.0).to(tl.float32)
-        xv = tl.where(m_mask, (1.0 - forget) * dv + gain * mv, 0.0)
-        tl.store(XBuf + st_id * D + m_offs, xv, mask=m_mask, cache_modifier=".cg")
-        part_sq = tl.sum(xv * xv)
-        tl.debug_barrier()
-        tl.atomic_add(SumSqBuf + st_id, part_sq, sem="acq_rel")
-        done_prev = tl.atomic_add(CntBuf + st_id, 1, sem="acq_rel")
-        if done_prev == M_BLOCKS - 1:
-            tl.debug_barrier()
-            total_sq = tl.atomic_xchg(SumSqBuf + st_id, 0.0, sem="acq_rel")
-            tl.atomic_xchg(CntBuf + st_id, 0, sem="acq_rel")
-            rstd = rsqrt(tl.div_rn(total_sq, D) + norm_eps)
-            cols = tl.arange(0, BLOCK_D)
-            d_mask = cols < D
-            x_full = tl.load(XBuf + st_id * D + cols, mask=d_mask, other=0.0, cache_modifier=".cg").to(tl.float32)
-            w_full = tl.load(NormW + s * stride_w_s + cols, mask=d_mask, other=0.0).to(tl.float32)
-            y_full = x_full * rstd * w_full
-            tl.store(Out + st_id * D + cols, y_full.to(Out.dtype.element_ty), mask=d_mask)
-            if HAS_GDC_LAUNCH:
-                tl.extra.cuda.gdc_launch_dependents()
-
     _USE_SM90_PDL_BLEND = os.environ.get("LOOP2D_SM90_WS_FUSED", "1").strip() != "0"
-    _WS_SCRATCH: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    _WS_SCRATCH: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def _get_ws_scratch(dev: torch.device, d: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _get_ws_scratch(dev: torch.device, d: int) -> tuple[torch.Tensor, torch.Tensor]:
         key = (dev, d)
         bufs = _WS_SCRATCH.get(key)
         if bufs is None:
             bufs = (
                 torch.empty((32, 64), dtype=torch.bfloat16, device=dev),
                 torch.empty((32, d), dtype=torch.float32, device=dev),
-                torch.zeros((32,), dtype=torch.float32, device=dev),
-                torch.zeros((32,), dtype=torch.int32, device=dev),
             )
             _WS_SCRATCH[key] = bufs
         return bufs
@@ -664,7 +768,7 @@ def register_vllm_plugin() -> bool:
         ):
             out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
             st_cnt = num_streams * num_tokens
-            hidden, x_buf, sum_sq_buf, cnt_buf = _get_ws_scratch(message.device, d)
+            hidden, x_buf = _get_ws_scratch(message.device, d)
             blk_d = triton.next_power_of_2(d)
             _ws_down_sm90_pdl_kernel[(st_cnt, rank)](
                 dest,
@@ -685,47 +789,9 @@ def register_vllm_plugin() -> bool:
             has_wg = ws_gate is not None
             wg_arg = ws_gate if has_wg else norm_weight
             vp_arg = valid_or_pos if has_wg else norm_weight
-            if len(layer.conv_states) == 1:
-                blk_m = 32
-                m_blocks = triton.cdiv(d, blk_m)
-                _ws_up_mix_l1_sm90_pdl_kernel[(st_cnt, m_blocks)](
-                    dest,
-                    message,
-                    hidden,
-                    up,
-                    wg_arg,
-                    vp_arg,
-                    x_buf,
-                    dest.stride(0),
-                    num_tokens,
-                    USE_POS_VALID=use_pos_valid,
-                    HAS_WS_GATE=has_wg,
-                    R=rank,
-                    D=d,
-                    BLOCK_M=blk_m,
-                    HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
-                    num_warps=4,
-                    enable_fp_fusion=False,
-                    launch_pdl=True,
-                )
-                _ws_norm_l1_sm90_pdl_kernel[(st_cnt,)](
-                    x_buf,
-                    norm_weight,
-                    out,
-                    norm_weight.stride(0),
-                    num_tokens,
-                    norm_eps,
-                    D=d,
-                    BLOCK_D=blk_d,
-                    HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
-                    num_warps=8,
-                    enable_fp_fusion=False,
-                    launch_pdl=True,
-                )
-                return out
-            blk_m = 16 if st_cnt == 1 else 32
+            blk_m = 32 if st_cnt == 1 else 64
             m_blocks = triton.cdiv(d, blk_m)
-            _ws_up_mix_norm_sm90_pdl_kernel[(st_cnt, m_blocks)](
+            _ws_up_mix_l1_sm90_pdl_kernel[(st_cnt, m_blocks)](
                 dest,
                 message,
                 hidden,
@@ -733,23 +799,29 @@ def register_vllm_plugin() -> bool:
                 wg_arg,
                 vp_arg,
                 x_buf,
-                sum_sq_buf,
-                cnt_buf,
-                norm_weight,
-                out,
                 dest.stride(0),
-                norm_weight.stride(0),
                 num_tokens,
-                norm_eps,
                 USE_POS_VALID=use_pos_valid,
                 HAS_WS_GATE=has_wg,
                 R=rank,
                 D=d,
                 BLOCK_M=blk_m,
-                M_BLOCKS=m_blocks,
-                BLOCK_D=blk_d,
                 HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
                 num_warps=4,
+                enable_fp_fusion=False,
+                launch_pdl=True,
+            )
+            _ws_norm_l1_sm90_pdl_kernel[(st_cnt,)](
+                x_buf,
+                norm_weight,
+                out,
+                norm_weight.stride(0),
+                num_tokens,
+                norm_eps,
+                D=d,
+                BLOCK_D=blk_d,
+                HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
+                num_warps=8,
                 enable_fp_fusion=False,
                 launch_pdl=True,
             )
@@ -1097,21 +1169,33 @@ def register_vllm_plugin() -> bool:
     def _init_loop2d_buffers(self: Any, extra_path: Path) -> None:
         global _ACTIVE_STATUS
         payload = torch.load(extra_path, map_location="cpu", weights_only=False)
-        raw_st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
+        num_passes = int(self.config.num_loop_passes)
+        by_pass = payload.get("by_pass") if isinstance(payload, dict) else None
+        if isinstance(by_pass, dict) and str(num_passes) in by_pass:
+            raw_st = by_pass[str(num_passes)]
+        else:
+            raw_st = payload["attnres_2d_state"] if ("attnres_2d_state" in payload) else payload
         mode = str(payload.get("mode", "attnres_2d"))
         if mode == "std" or not raw_st or "g_h_core_att" not in raw_st:
             self._loop2d_enabled = False
             self._loop2d_has_ws = False
             return
         is_grid = mode == "attnres_2d_grid"
-        num_passes = int(self.config.num_loop_passes)
         st = _adapt_extra_state_for_passes(raw_st, num_passes, is_grid=is_grid)
         d = int(self.hidden_size)
         core = self.loop_core
         core_len = len(core)
         post_len = len(self.layers) - core.stop
+        try:
+            self._l2d_max_num_seqs = int(get_current_vllm_config().scheduler_config.max_num_seqs)
+        except Exception:
+            self._l2d_max_num_seqs = 1024
         carry_cut = os.environ.get("LOOP2D_CARRY_CUT", "").strip() == "1"
         skip_ws = os.environ.get("LOOP2D_SKIP_WS", "").strip() == "1"
+        has_by_pass_ws = isinstance(by_pass, dict) and str(num_passes) in by_pass
+        ws_max_p = int(os.environ.get("LOOP2D_WS_MAX_PASSES", "99" if has_by_pass_ws else "2"))
+        if num_passes > ws_max_p:
+            skip_ws = True
         has_msg0_keys = ("g_h_msg0" in st) and ("g_h_msg0_pool" in st)
         msg0_nonzero = bool(has_msg0_keys and float(st["g_h_msg0"].abs().max().item()) > 0.0)
 
@@ -1432,7 +1516,8 @@ def register_vllm_plugin() -> bool:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         eps = self.config.rms_norm_eps
         num_tokens, d = write_sig.shape
-        num_reqs = max(1, int(query_start_loc.shape[0]) - 1)
+        max_seqs = getattr(self, "_l2d_max_num_seqs", 1024)
+        num_reqs = max(1, int(query_start_loc.shape[0]) - 1, min(num_tokens, max_seqs))
         u_hat = (write_sig * torch.rsqrt(write_sig.square().mean(dim=-1, keepdim=True) + eps)).contiguous()
         h_out = torch.zeros((num_tokens, d), dtype=torch.bfloat16, device=write_sig.device)
         h_shift = torch.zeros((num_tokens, d), dtype=torch.bfloat16, device=write_sig.device)
@@ -1458,6 +1543,141 @@ def register_vllm_plugin() -> bool:
             h_next_in = torch.where(same_req_prev.unsqueeze(-1), h_out[idx_prev], h_shift)
         return h_out, h_next_in
 
+    def _sconv_and_attn_res_2d(
+        self: Any,
+        sconv_mod: Any,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        conv_out: torch.Tensor,
+        owner: Any,
+        stack_slice: torch.Tensor,
+        last_if_addend: torch.Tensor | None,
+        next_query: torch.Tensor,
+        next_norm: nn.Module | None,
+        next_h_carry: torch.Tensor,
+        next_gh: torch.Tensor | None,
+        addend: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        compute_next: bool = True,
+    ) -> torch.Tensor | None:
+        if not compute_next:
+            sconv_mod(x, positions, addend=addend, residual=residual, out=conv_out, owner=owner)
+            return None
+        num_tokens, d = conv_out.shape
+        conv_w = sconv_mod.conv_weight if not sconv_mod.dynamic else None
+        norm_ok = (next_norm is None) or (next_norm.weight.shape == next_query.shape and next_norm.weight.is_contiguous())
+        bufs_ok = (
+            num_tokens > 0
+            and conv_out.is_contiguous()
+            and stack_slice.shape[0] > 0
+            and stack_slice.stride(1) == d
+            and stack_slice.stride(2) == 1
+            and next_query.is_contiguous()
+            and norm_ok
+            and (conv_w is not None and conv_w.shape == (d, 4) and conv_w.is_contiguous())
+            and (addend is None or (addend.is_contiguous() and addend.shape == conv_out.shape))
+            and (residual is None or (addend is not None and residual.is_contiguous() and residual.shape == conv_out.shape))
+            and (last_if_addend is None or (last_if_addend.is_contiguous() and last_if_addend.shape == conv_out.shape))
+        )
+        if (next_gh is None) and self.normalize_values and bufs_ok and x.dtype == torch.bfloat16:
+            x_c = x if x.is_contiguous() else x.contiguous()
+            return sconv_mod.conv_mix(
+                x_c,
+                positions,
+                conv_out,
+                stack_slice,
+                last_if_addend,
+                next_query,
+                next_norm,
+                addend=addend,
+                residual=residual,
+                owner=owner,
+            )
+        m = conv_metadata(owner)
+        num_stack = int(stack_slice.shape[0])
+        if (
+            bufs_ok
+            and num_tokens <= 4
+            and int(next_query.shape[0]) == 1
+            and num_stack <= 16
+            and m is not None
+            and x.stride(1) == 1
+            and (next_gh is None or next_h_carry.is_contiguous())
+        ):
+            stream_off, stream_w = owner.stream_ranges[sconv_mod.stream]
+            cache = owner.kv_cache
+            if cache.stride(3) == 1:
+                apply_norm = next_norm is not None
+                out_dtype = conv_out.dtype if apply_norm else torch.float32
+                out = torch.empty((1, num_tokens, d), dtype=out_dtype, device=conv_out.device)
+                has_carry = next_gh is not None
+                conv_is_addend = last_if_addend is not None
+                _sconv_attn_res_2d_kernel[(num_tokens,)](
+                    x,
+                    cache,
+                    conv_w,
+                    conv_out,
+                    residual if residual is not None else conv_out,
+                    addend if addend is not None else conv_out,
+                    positions,
+                    m.seq_idx,
+                    m.slot_mapping,
+                    m.block_table,
+                    m.query_start,
+                    stack_slice,
+                    last_if_addend if conv_is_addend else conv_out,
+                    next_h_carry if has_carry else conv_out,
+                    next_gh if has_carry else next_query[:, 0],
+                    next_query,
+                    next_norm.weight if apply_norm else next_query,
+                    out,
+                    x.stride(0),
+                    cache.stride(0),
+                    cache.stride(1),
+                    cache.stride(2),
+                    conv_w.stride(0),
+                    conv_w.stride(1),
+                    m.block_table.stride(0),
+                    m.block_table.shape[1],
+                    cache.shape[2],
+                    5.0 ** -0.5,
+                    stack_slice.stride(0),
+                    num_tokens,
+                    1e-6,
+                    0.0 if next_norm is None else next_norm.eps,
+                    float(math.log(num_stack + 1)),
+                    STREAM_OFF=stream_off,
+                    STREAM_W=stream_w,
+                    H_CACHE=cache.shape[1],
+                    D=d,
+                    HAS_RES=residual is not None,
+                    HAS_ADDEND=addend is not None,
+                    CONV_IS_ADDEND=conv_is_addend,
+                    N_STACK=num_stack,
+                    HAS_CARRY=has_carry,
+                    NORMALIZE=self.normalize_values,
+                    APPLY_NORM=apply_norm,
+                    BLOCK_N=triton.next_power_of_2(num_stack + 1),
+                    BLOCK_D=triton.next_power_of_2(d),
+                    HAS_GDC_LAUNCH=_HAS_GDC_LAUNCH,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                    launch_pdl=True,
+                )
+                return out
+        sconv_mod(x, positions, addend=addend, residual=residual, out=conv_out, owner=owner)
+        return attn_res_2d(
+            stack_slice,
+            last_if_addend if last_if_addend is not None else conv_out,
+            conv_out if last_if_addend is not None else None,
+            next_query,
+            None if next_norm is None else next_norm.weight,
+            0.0 if next_norm is None else next_norm.eps,
+            self.normalize_values,
+            h_carry=next_h_carry,
+            gamma_h=next_gh,
+        )
+
     def _run_layer_2d(
         self: Any,
         i: int,
@@ -1476,7 +1696,8 @@ def register_vllm_plugin() -> bool:
         next_gh: torch.Tensor | None,
         positions: torch.Tensor,
         tau: torch.Tensor | None,
-    ) -> tuple[int, torch.Tensor]:
+        compute_next: bool = True,
+    ) -> tuple[int, torch.Tensor | None]:
         layer = self.layers[i]
         partial = stack[num_blocks]
         owner = layer.conv_states[pass_idx]
@@ -1557,20 +1778,22 @@ def register_vllm_plugin() -> bool:
 
         first = i % self.block_size == 0
         attn_out = torch.empty_like(partial)
-        layer.attn_sconv(attn_reduced, positions, out=attn_out, owner=owner)
-
         mlp_norm = None if (messages is not None or use_ws) else layer.mlp_norm
-        mlp_in = attn_res_2d(
+        mlp_in = _sconv_and_attn_res_2d(
+            self,
+            layer.attn_sconv,
+            attn_reduced,
+            positions,
+            attn_out,
+            owner,
             stack[: num_blocks + first],
-            attn_out if first else partial,
-            None if first else attn_out,
+            None if first else partial,
             self.attn_res.mlp_queries[i],
-            None if mlp_norm is None else mlp_norm.weight,
-            0.0 if mlp_norm is None else mlp_norm.eps,
-            self.normalize_values,
-            h_carry=h_carry,
-            gamma_h=self._l2d_gh_mlp[(i, pass_idx)],
+            mlp_norm,
+            h_carry,
+            self._l2d_gh_mlp[(i, pass_idx)],
         )
+        assert mlp_in is not None
         if messages is not None:
             norm = layer.mlp_norm
             mlp_in = layer.blend(slice(3, 4), mlp_in, messages[3:], norm.weight, norm.eps)
@@ -1593,17 +1816,22 @@ def register_vllm_plugin() -> bool:
         if residual is None:
             num_blocks += 1
         mlp_y = layer.mlp(mlp_in[0], pass_idx=pass_idx)
-        layer.mlp_sconv(mlp_y, positions, addend=attn_out, residual=residual, out=stack[num_blocks], owner=owner)
-        outputs = attn_res_2d(
-            stack[:num_blocks],
+        outputs = _sconv_and_attn_res_2d(
+            self,
+            layer.mlp_sconv,
+            mlp_y,
+            positions,
             stack[num_blocks],
+            owner,
+            stack[:num_blocks],
             None,
             next_query,
-            None if next_norm is None else next_norm.weight,
-            0.0 if next_norm is None else next_norm.eps,
-            self.normalize_values,
-            h_carry=next_h_carry,
-            gamma_h=next_gh,
+            next_norm,
+            next_h_carry,
+            next_gh,
+            addend=attn_out,
+            residual=residual,
+            compute_next=compute_next,
         )
         return num_blocks, outputs
 
@@ -1620,16 +1848,12 @@ def register_vllm_plugin() -> bool:
         use_pos_valid: bool,
         include_coda: bool,
         clone_ws: bool,
+        saved_prelude: tuple[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         core = self.loop_core
+        num_passes = self.config.num_loop_passes
         is_grid = bool(getattr(self, "_loop2d_is_grid", False) and h_carry.ndim == 3)
         n_tracks = int(h_carry.shape[0]) if is_grid else 1
-        stack[0].copy_(inputs_embeds)
-        num_blocks = 0
-        inputs = bank = prelude_blocks = prelude_partial = None
-        core_end_partial: torch.Tensor | None = None
-        ws_out: torch.Tensor | None = None
-        aux_hidden_states: list[torch.Tensor] = []
 
         def _hc_for_visit(li: int, lp: int) -> torch.Tensor:
             if not is_grid:
@@ -1661,21 +1885,54 @@ def register_vllm_plugin() -> bool:
                 gamma_h=self._l2d_all_msg0_pool,
             ).view(len(core), 4, n_tok_v, d_v)
 
+        bank: torch.Tensor | None = None
+        core_end_partial: torch.Tensor | None = None
+        ws_out: torch.Tensor | None = None
+        aux_hidden_states: list[torch.Tensor] = []
+
+        if saved_prelude is None:
+            stack[0].copy_(inputs_embeds)
+            num_blocks = 0
+            inputs: torch.Tensor | None = None
+            prelude_blocks: int | None = None
+            prelude_partial: torch.Tensor | None = None
+            start_visit = 0
+        else:
+            prelude_blocks, prelude_partial = saved_prelude
+            num_blocks = prelude_blocks
+            stack[num_blocks].copy_(prelude_partial)
+            core0_uses_ws = (ws_arg_pass0 is not None) and (self._l2d_gh_msg0_tanh[0] is not None)
+            core0_norm = None if core0_uses_ws else self.layers[core.start].attn_norm
+            inputs = attn_res_2d(
+                stack[:num_blocks],
+                prelude_partial,
+                None,
+                self.attn_res.attn_queries[core.start - 1],
+                None if core0_norm is None else core0_norm.weight,
+                0.0 if core0_norm is None else core0_norm.eps,
+                self.normalize_values,
+                h_carry=_hc_for_visit(core.start, 0),
+                gamma_h=self._l2d_gh_attn[(core.start, 0)],
+            )
+            start_visit = core.start
+
         eff_visits = visits if include_coda else [v for v in visits if v[0] < core.stop]
-        for visit, (i, pass_idx) in enumerate(eff_visits):
+        for visit in range(start_visit, len(eff_visits)):
+            i, pass_idx = eff_visits[visit]
             looped = pass_idx > 0
             cur_hc = _hc_for_visit(i, pass_idx)
             if i == core.start and not looped:
-                prelude_blocks = num_blocks
-                prelude_partial = (
-                    stack[num_blocks].clone()
-                    if (self.config.num_loop_passes > 1 or clone_ws or is_grid)
-                    else stack[num_blocks]
-                )
+                if saved_prelude is None:
+                    prelude_blocks = num_blocks
+                    prelude_partial = (
+                        stack[num_blocks].clone()
+                        if (num_passes > 1 or clone_ws or is_grid)
+                        else stack[num_blocks]
+                    )
             elif i == core.start:
                 assert prelude_blocks is not None and prelude_partial is not None
-                raw_bank = stack[prelude_blocks + 1 : num_blocks + 1].clone()
                 if _USE_SM90_PDL_BLEND and n_tok_v <= 4:
+                    raw_bank = stack[prelude_blocks + 1 : num_blocks + 1]
                     bank = attn_res_2d(
                         raw_bank[:1],
                         raw_bank[1],
@@ -1688,7 +1945,7 @@ def register_vllm_plugin() -> bool:
                         gamma_h=self._l2d_all_msg_pool_by_pass.get(pass_idx),
                     ).view(len(core), 4, n_tok_v, d_v)
                 else:
-                    bank = raw_bank
+                    bank = stack[prelude_blocks + 1 : num_blocks + 1].clone()
                 num_blocks = prelude_blocks
                 stack[num_blocks].copy_(prelude_partial)
                 inputs = attn_res_2d(
@@ -1706,6 +1963,7 @@ def register_vllm_plugin() -> bool:
             if include_coda and visit in self.aux_hidden_state_layers:
                 aux_hidden_states.append(stack[num_blocks].clone())
 
+            compute_next = not (i == core.stop - 1 and pass_idx < num_passes - 1)
             if visit + 1 == len(eff_visits):
                 next_hc = h_carry[n_tracks - 1] if is_grid else h_carry
                 if include_coda:
@@ -1743,12 +2001,13 @@ def register_vllm_plugin() -> bool:
                 next_gh,
                 positions,
                 tau,
+                compute_next=compute_next,
             )
 
             if i == core.stop - 1:
                 if is_grid and grid_ends is not None and pass_idx < n_tracks:
                     grid_ends[pass_idx].copy_(stack[num_blocks])
-                if pass_idx == self.config.num_loop_passes - 1:
+                if pass_idx == num_passes - 1:
                     assert prelude_blocks is not None and prelude_partial is not None
                     core_end_partial = stack[num_blocks].clone() if clone_ws else stack[num_blocks]
                     if self._loop2d_has_ws:
@@ -1786,10 +2045,15 @@ def register_vllm_plugin() -> bool:
         visits += [(i, p) for p in range(num_passes) for i in core]
         visits += [(i, 0) for i in range(core.stop, len(self.layers))]
 
-        attn_md_dict = get_forward_context().attn_metadata
+        fwd_ctx = get_forward_context()
+        attn_md_dict = fwd_ctx.attn_metadata
         layer0_name, _ = self.layers[0].attn._pass_cache(0)
         md0 = cast(Inkling2AttentionMetadata, attn_md_dict[layer0_name]) if isinstance(attn_md_dict, dict) else None
-        is_multi_token = (md0 is not None) and (md0.max_query_len > 1)
+        cg_mode = getattr(fwd_ctx, "cudagraph_runtime_mode", None)
+        is_piecewise_cg = (cg_mode is not None) and (getattr(cg_mode, "name", "") == "PIECEWISE")
+        is_multi_token = ((md0 is not None) and (md0.max_query_len > 1)) or (
+            is_piecewise_cg and num_tokens > 1
+        )
 
         if not is_multi_token:
             # Fast O(1) CUDAGraph-safe 1-token decode path (+0 CPU syncs, +0 B extra KV, 2 fused Triton launches)
@@ -1797,6 +2061,11 @@ def register_vllm_plugin() -> bool:
             prev_state = _read_state_from_conv_padding(self, positions, num_tokens)
             h_carry = prev_state if is_grid else prev_state[0]
             ws_bank = prev_state[1:3] if self._loop2d_has_ws else None
+            ws_valid_dec = (
+                (ws_bank.float().square().mean(dim=(0, 2)) > 1e-12).to(torch.float32)
+                if ws_bank is not None
+                else None
+            )
             out, aux_hs, core_end_p, pre_p, ws_out, grid_ends = _run_visits_2d(
                 self,
                 visits,
@@ -1806,8 +2075,8 @@ def register_vllm_plugin() -> bool:
                 tau,
                 h_carry,
                 ws_bank,
-                positions,
-                True,
+                ws_valid_dec,
+                False,
                 include_coda=True,
                 clone_ws=False,
             )
@@ -1877,6 +2146,18 @@ def register_vllm_plugin() -> bool:
 
         default_pf = "2" if self._loop2d_has_ws else "1"
         jacobi_passes = int(os.environ.get("LOOP2D_PREFILL_PASSES", default_pf))
+        all_pre_zero = all(
+            self._l2d_gh_attn.get((i, 0)) is None for i in range(1, core.start)
+        ) and all(
+            self._l2d_gh_mlp.get((i, 0)) is None for i in range(core.start)
+        )
+        can_skip_prelude = bool(
+            core.start > 0
+            and all_pre_zero
+            and not any(v < core.start for v in self.aux_hidden_state_layers)
+        )
+        prelude_blocks_const = sum(1 for ii in range(core.start) if ii % self.block_size == 0)
+        saved_prelude: tuple[int, torch.Tensor] | None = None
         out_final: torch.Tensor | None = None
         aux_final: list[torch.Tensor] = []
         h_out_final: torch.Tensor | None = None
@@ -1902,13 +2183,17 @@ def register_vllm_plugin() -> bool:
                 False,
                 include_coda=is_last,
                 clone_ws=True,
+                saved_prelude=saved_prelude if (kp > 0 and can_skip_prelude) else None,
             )
+            if kp == 0 and can_skip_prelude:
+                saved_prelude = (prelude_blocks_const, pre_p)
             if is_grid:
                 n_tr = int(init_state.shape[0])
                 ho_list, hn_list = [], []
                 block_a = triton.next_power_of_2(self.hidden_size + 1) // 2
                 block_b = max(triton.next_power_of_2(self.hidden_size - block_a), 16)
-                num_reqs = max(1, int(qsl_gpu.shape[0]) - 1)
+                max_seqs = getattr(self, "_l2d_max_num_seqs", 1024)
+                num_reqs = max(1, int(qsl_gpu.shape[0]) - 1, min(num_tokens, max_seqs))
                 eps = self.config.rms_norm_eps
                 for p_i in range(n_tr):
                     wsig_p = grid_ends[p_i].float() - pre_p.float()

@@ -284,6 +284,7 @@ def save_fsdp_bf16_checkpoint(
     step: int,
     tag: str,
     extra_only: bool = False,
+    by_pass_states: dict[str, dict[str, torch.Tensor]] | None = None,
 ) -> None:
     if extra_only:
         if dist.is_initialized():
@@ -298,21 +299,21 @@ def save_fsdp_bf16_checkpoint(
             if wrapped_to_clean_key(raw_k).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
         }
         extra_state = wrap.m.export_extra_state_dict(raw_extra)
-        torch.save(
-            {
-                "mode": wrap.m.mode,
-                "loop_num_passes": wrap.m.loop_passes,
-                "core_att_only": wrap.m.core_att_only,
-                "keep_ws": wrap.m.keep_ws,
-                "fixed_lambda": wrap.m.fixed_lambda,
-                "const_lambda": wrap.m.const_lambda,
-                "trainable_added_params": wrap.m.count_added_params(),
-                "step": step,
-                "backbone_frozen": True,
-                "attnres_2d_state": extra_state,
-            },
-            ckpt_dir / "attnres_2d_extra.pt",
-        )
+        payload_out: dict[str, Any] = {
+            "mode": wrap.m.mode,
+            "loop_num_passes": wrap.m.loop_passes,
+            "core_att_only": wrap.m.core_att_only,
+            "keep_ws": wrap.m.keep_ws,
+            "fixed_lambda": wrap.m.fixed_lambda,
+            "const_lambda": wrap.m.const_lambda,
+            "trainable_added_params": wrap.m.count_added_params(),
+            "step": step,
+            "backbone_frozen": True,
+            "attnres_2d_state": extra_state,
+        }
+        if by_pass_states is not None:
+            payload_out["by_pass"] = by_pass_states
+        torch.save(payload_out, ckpt_dir / "attnres_2d_extra.pt")
         idx_src = src_ckpt_dir / "model.safetensors.index.json"
         if idx_src.exists():
             shutil.copy2(idx_src, ckpt_dir / "model.safetensors.index.json")
@@ -378,20 +379,20 @@ def save_fsdp_bf16_checkpoint(
         (ckpt_dir / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": tot_b}, "weight_map": wmap}, indent=2)
         )
-        torch.save(
-            {
-                "mode": wrap.m.mode,
-                "loop_num_passes": wrap.m.loop_passes,
-                "core_att_only": wrap.m.core_att_only,
-                "keep_ws": wrap.m.keep_ws,
-                "fixed_lambda": wrap.m.fixed_lambda,
-                "const_lambda": wrap.m.const_lambda,
-                "trainable_added_params": wrap.m.count_added_params(),
-                "step": step,
-                "attnres_2d_state": wrap.m.export_extra_state_dict(extra_state),
-            },
-            ckpt_dir / "attnres_2d_extra.pt",
-        )
+        payload_out_full: dict[str, Any] = {
+            "mode": wrap.m.mode,
+            "loop_num_passes": wrap.m.loop_passes,
+            "core_att_only": wrap.m.core_att_only,
+            "keep_ws": wrap.m.keep_ws,
+            "fixed_lambda": wrap.m.fixed_lambda,
+            "const_lambda": wrap.m.const_lambda,
+            "trainable_added_params": wrap.m.count_added_params(),
+            "step": step,
+            "attnres_2d_state": wrap.m.export_extra_state_dict(extra_state),
+        }
+        if by_pass_states is not None:
+            payload_out_full["by_pass"] = by_pass_states
+        torch.save(payload_out_full, ckpt_dir / "attnres_2d_extra.pt")
         for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json"]:
             src_f, dst_f = src_ckpt_dir / fn, ckpt_dir / fn
             if src_f.exists() and not dst_f.exists():
@@ -451,6 +452,14 @@ def main() -> None:
     p.add_argument("--lock-global-carry", action="store_true", help="Keep Core Global-Attention carry gates (g_h_core_att, g_h_msg_pool[...,:3], g_h_msg0[:,:3]) locked at 0")
     p.add_argument("--lr-gate-router", type=float, default=0.0, help="Optional dedicated LR for Core MessageGates (28.3M) + MoE TopKRouter gates (7.1M)")
     p.add_argument("--elastic-passes", type=str, default="", help="Comma-separated elastic loop depths per step, e.g. '1,2,3' or '1,1,2,3'")
+    p.add_argument(
+        "--elastic-teacher-passes",
+        type=str,
+        default="",
+        help="Optional comma-separated teacher loop depths per step matching --elastic-passes, e.g. '3,3,3,4,3'",
+    )
+    p.add_argument("--per-pass-scalars", action="store_true", help="Maintain dedicated <15 KB 2D scalar banks per loop budget P in attnres_2d_extra.pt['by_pass']")
+    p.add_argument("--clean-deep-passes", action="store_true", help="For P >= 3 in --per-pass-scalars, lock g_h_msg0=0 and pre-Global L10/Global {4,5,11} carry=0")
     args = p.parse_args()
 
     rank, world, local_rank, device = init_dist()
@@ -469,7 +478,17 @@ def main() -> None:
     grad_accum = args.global_seqs_per_step // (world * micro_seqs)
 
     elastic_list = [int(x) for x in args.elastic_passes.split(",") if x.strip()] if args.elastic_passes.strip() else []
+    elastic_teach_list = (
+        [int(x) for x in args.elastic_teacher_passes.split(",") if x.strip()]
+        if args.elastic_teacher_passes.strip()
+        else []
+    )
+    if elastic_teach_list and elastic_list and len(elastic_teach_list) != len(elastic_list):
+        raise ValueError(
+            f"--elastic-teacher-passes length ({len(elastic_teach_list)}) must match --elastic-passes length ({len(elastic_list)})"
+        )
     max_loop_passes = max(elastic_list) if elastic_list else args.loop_passes
+    max_teacher_passes = max(elastic_teach_list) if elastic_teach_list else args.distill_teacher_passes
     if args.freeze_backbone:
         args.lr_base = 0.0
         args.lr_attnres_q = 0.0
@@ -623,9 +642,9 @@ def main() -> None:
         print(f"[FSDP2] broadcast 26.4B model across {world} GPUs in {time.perf_counter()-t_load:.1f}s | added_params={wrap.m.count_added_params():,}", flush=True)
 
     t_wrap: TeacherFSDPWrapper | None = None
-    if args.teacher_model is not None and args.distill_teacher_passes > 0:
+    if args.teacher_model is not None and max_teacher_passes > 0:
         t_load_teach = time.perf_counter()
-        t_cfg = Inkling2Config.from_json(args.teacher_model / "config.json", loop_num_passes=args.distill_teacher_passes)
+        t_cfg = Inkling2Config.from_json(args.teacher_model / "config.json", loop_num_passes=max_teacher_passes)
         t_fp32_sub = (
             "e_score_correction_bias", "mlp.gate.weight", "post_attention_convolution",
             "post_mlp_convolution", "sconv.conv1d", "attention_input", "mlp_input",
@@ -690,9 +709,10 @@ def main() -> None:
         if dist.is_initialized():
             dist.barrier()
         if is_main(rank):
+            teach_p_desc = f"{args.elastic_teacher_passes}(max={max_teacher_passes})" if elastic_teach_list else str(max_teacher_passes)
             print(
                 f"[FSDP2] broadcast frozen 26.4B teacher ({args.teacher_model.name}, mode={args.teacher_mode}, "
-                f"P={args.distill_teacher_passes}, K={1 if args.teacher_mode == 'std' else args.teacher_jacobi_passes}) "
+                f"P={teach_p_desc}, K={1 if args.teacher_mode == 'std' else args.teacher_jacobi_passes}) "
                 f"in {time.perf_counter()-t_load_teach:.1f}s",
                 flush=True,
             )
@@ -720,11 +740,15 @@ def main() -> None:
                 param.requires_grad_(False)
             elif args.freeze_moe_routers and (".mlp.gate." in cname or cname.startswith(("model.embed_tokens.", "lm_head."))):
                 param.requires_grad_(False)
+            elif args.freeze_attnres_global and cname.startswith("model.final_input."):
+                param.requires_grad_(False)
             elif args.freeze_global_attn and cname.startswith("model.layers."):
                 lid = int(cname.split(".")[2])
                 if lid in global_lids and any(s in cname for s in global_attn_subs):
                     param.requires_grad_(False)
-                elif args.freeze_attnres_global and lid in global_lids and ".mlp_input." in cname:
+                elif args.freeze_attnres_global and lid in global_lids and any(
+                    s in cname for s in (".mlp_input.", ".mlp_message_gate.", ".post_attention_layernorm.", ".post_mlp_convolution.", ".message_input.")
+                ):
                     param.requires_grad_(False)
 
     replicated_params: list[nn.Parameter] = []
@@ -766,7 +790,56 @@ def main() -> None:
 
     use_fused_adam = bool(os.environ.get("RBA_FUSED_ADAMW", "1").strip() != "0")
     opt_base = torch.optim.AdamW(adam_base_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if adam_base_groups else None
-    opt_extra = torch.optim.AdamW(adam_extra_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if adam_extra_groups else None
+    opt_extra = torch.optim.AdamW(adam_extra_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam) if (adam_extra_groups and not args.per_pass_scalars) else None
+
+    rep_named: dict[str, nn.Parameter] = {
+        wrapped_to_clean_key(rn): prm
+        for rn, prm in wrap.named_parameters()
+        if wrapped_to_clean_key(rn).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES)
+    }
+    pass_banks: dict[int, dict[str, nn.Parameter]] = {}
+    opt_extra_by_p: dict[int, torch.optim.AdamW] = {}
+
+    def _mask_deep_bank_(bank: dict[str, nn.Parameter], lp_val: int) -> None:
+        if not args.clean_deep_passes or lp_val < 3:
+            return
+        with torch.no_grad():
+            for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                if mk in bank:
+                    bank[mk].zero_()
+            if "g_h_core_att" in bank and bank["g_h_core_att"].shape[0] >= 12:
+                bank["g_h_core_att"][[4, 5, 11]] = 0.0
+            if "g_h_msg_pool" in bank and bank["g_h_msg_pool"].shape[0] >= 12:
+                bank["g_h_msg_pool"][[5, 11], :, :3] = 0.0
+
+    def _load_bank_into_model_(lp_val: int) -> None:
+        if lp_val not in pass_banks:
+            return
+        with torch.no_grad():
+            for bk, bp in pass_banks[lp_val].items():
+                rep_named[bk].copy_(bp)
+
+    if args.per_pass_scalars and elastic_list and rep_named:
+        for lp_val in sorted(set(elastic_list)):
+            b_dict: dict[str, nn.Parameter] = {}
+            lam_g, sc_g = [], []
+            for bk, src_p in rep_named.items():
+                cp = nn.Parameter(src_p.detach().clone(), requires_grad=src_p.requires_grad)
+                b_dict[bk] = cp
+                if cp.requires_grad:
+                    if bk == "theta_lambda":
+                        lam_g.append(cp)
+                    elif bk.startswith("g_h_"):
+                        sc_g.append(cp)
+            _mask_deep_bank_(b_dict, lp_val)
+            pass_banks[lp_val] = b_dict
+            grps_p = []
+            if lam_g:
+                grps_p.append({"params": lam_g, "lr": args.lr_lambda, "weight_decay": 0.0, "kind": "lambda"})
+            if sc_g:
+                grps_p.append({"params": sc_g, "lr": args.lr_scalar, "weight_decay": 0.0, "kind": "scalar"})
+            if grps_p:
+                opt_extra_by_p[lp_val] = torch.optim.AdamW(grps_p, betas=(0.9, 0.95), eps=1e-8, fused=use_fused_adam)
 
     eval_ks = [1, 2, 3, 4, 8]
     ev0 = evaluate_multipass_fsdp(wrap, val_ds, eval_ks, args.val_seqs, rank, world, device)
@@ -801,16 +874,19 @@ def main() -> None:
         mult = lr_mult(step)
         freeze_base = args.freeze_backbone or (wrap.m.has_carry and (step < args.freeze_base_steps))
         step_lp = elastic_list[step % len(elastic_list)] if elastic_list else max_loop_passes
+        step_tp = elastic_teach_list[step % len(elastic_teach_list)] if elastic_teach_list else args.distill_teacher_passes
         if wrap.m.has_carry:
             if elastic_list:
-                if train_ds.seq_len >= 32768:
+                if train_ds.seq_len >= 24576:
                     eff_k = 5 if step_lp == 1 else (3 if step_lp >= 3 else 4)
-                    eff_bp = 2 if step_lp <= 2 else 1
+                    eff_bp = min(args.backprop_last, 2) if step_lp <= 3 else 1
                 else:
                     eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
                     eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
             else:
-                eff_k, eff_bp = args.passes, args.backprop_last
+                eff_k = args.passes
+                eff_bp = (min(args.backprop_last, 2) if step_lp <= 3 else 1) if train_ds.seq_len >= 24576 else args.backprop_last
+                eff_bp = min(eff_k, eff_bp)
         else:
             eff_k, eff_bp = 1, 1
 
@@ -822,37 +898,59 @@ def main() -> None:
                     else (args.lr_gate_router if g["kind"] == "gate_router" else args.lr_base)
                 )
                 g["lr"] = 0.0 if freeze_base else (blr * mult)
-        if opt_extra is not None:
-            for g in opt_extra.param_groups:
+        active_opt_extra = opt_extra_by_p.get(step_lp) if pass_banks else opt_extra
+        if pass_banks:
+            _load_bank_into_model_(step_lp)
+        if active_opt_extra is not None:
+            for g in active_opt_extra.param_groups:
                 blr = args.lr_lambda if g["kind"] == "lambda" else args.lr_scalar
                 g["lr"] = blr * mult
 
         if opt_base is not None:
             opt_base.zero_grad(set_to_none=True)
-        if opt_extra is not None:
-            opt_extra.zero_grad(set_to_none=True)
+        if active_opt_extra is not None:
+            active_opt_extra.zero_grad(set_to_none=True)
+        for rp in replicated_params:
+            rp.grad = None
 
         if elastic_list and step > 0:
             torch.cuda.empty_cache()
-        step_loss = 0.0
+        local_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        local_valid_sum = 0
         for ga in range(grad_accum):
             base_off = step * args.global_seqs_per_step + ga * (world * micro_seqs) + rank * micro_seqs
             s_indices = [(base_off + m_i) % train_ds.n_seqs for m_i in range(micro_seqs)]
-            ids, lbl, doc = train_ds.get_batch(s_indices, device)
+            ids_b, lbl_b, doc_b = train_ds.get_batch(s_indices, device)
+            local_valid_sum += int((lbl_b[:, 1:] != -100).sum().item())
+            local_batches.append((ids_b, lbl_b, doc_b))
+
+        tok_vec = torch.tensor([local_valid_sum], dtype=torch.int64, device=device)
+        if dist.is_initialized():
+            dist.all_reduce(tok_vec, op=dist.ReduceOp.SUM)
+        global_n_valid = max(1, int(tok_vec.item()))
+
+        step_loss_sum = 0.0
+        for ids, lbl, doc in local_batches:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                loss, _ = wrap(
+                loss, n_valid = wrap(
                     ids, lbl, doc,
                     passes=eff_k,
                     backprop_last=eff_bp,
                     active_loop_passes=step_lp,
-                    distill_teacher_passes=args.distill_teacher_passes,
+                    distill_teacher_passes=step_tp,
                     distill_kl_alpha=args.distill_kl_alpha,
                     distill_kl_temp=args.distill_kl_temp,
                     distill_hid_beta=args.distill_hid_beta,
                     teacher_model=t_wrap,
                 )
-            (loss / float(grad_accum)).backward()
-            step_loss += float(loss.item()) / float(grad_accum)
+            # Global token-count loss normalization across all ranks & grad_accum microbatches
+            # (compensates for FSDP2's 1/world grad average so sparse-assistant 32K long-context
+            # sequences and dense-assistant math/coding sequences receive identical per-token weight).
+            scale = (float(n_valid) * float(world)) / float(global_n_valid) if n_valid > 0 else 0.0
+            (loss * scale).backward()
+            step_loss_sum += float(loss.item()) * float(n_valid)
+
+        step_loss = (step_loss_sum * float(world)) / float(global_n_valid)
 
         if dist.is_initialized():
             for rp in replicated_params:
@@ -860,7 +958,26 @@ def main() -> None:
                     rp.grad = torch.zeros_like(rp)
                 dist.all_reduce(rp.grad, op=dist.ReduceOp.AVG)
 
-        if opt_extra is not None:
+        if pass_banks and step_lp in pass_banks and active_opt_extra is not None:
+            cur_bank = pass_banks[step_lp]
+            for bk, bp in cur_bank.items():
+                if bp.requires_grad and rep_named[bk].grad is not None:
+                    bp.grad = rep_named[bk].grad.detach().clone()
+            if args.clean_deep_passes and step_lp >= 3:
+                for mk in ("g_h_msg0", "g_h_msg0_pool"):
+                    if mk in cur_bank and cur_bank[mk].grad is not None:
+                        cur_bank[mk].grad.zero_()
+                if "g_h_core_att" in cur_bank and cur_bank["g_h_core_att"].grad is not None:
+                    cur_bank["g_h_core_att"].grad[[4, 5, 11]] = 0.0
+                if "g_h_msg_pool" in cur_bank and cur_bank["g_h_msg_pool"].grad is not None:
+                    cur_bank["g_h_msg_pool"].grad[[5, 11], :, :3] = 0.0
+            eps_ps = [p for g in active_opt_extra.param_groups for p in g["params"] if p.grad is not None]
+            if eps_ps:
+                torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)
+            active_opt_extra.step()
+            _mask_deep_bank_(cur_bank, step_lp)
+            _load_bank_into_model_(step_lp)
+        elif opt_extra is not None:
             eps_ps = [p for g in opt_extra.param_groups for p in g["params"] if p.grad is not None]
             if eps_ps:
                 torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)
@@ -897,12 +1014,20 @@ def main() -> None:
                     f.write(json.dumps(rec) + "\n")
 
         if step_1 % args.eval_every == 0 or step_1 == total_steps:
+            if pass_banks and max_loop_passes in pass_banks:
+                _load_bank_into_model_(max_loop_passes)
             ev = evaluate_multipass_fsdp(wrap, val_ds, eval_ks, args.val_seqs, rank, world, device)
             if elastic_list:
-                ev["by_loop_passes"] = {
-                    f"P{lp}": evaluate_multipass_fsdp(wrap, val_ds, [1, 2, 4, 8], args.val_seqs, rank, world, device, active_loop_passes=lp)
-                    for lp in sorted(set(elastic_list))
-                }
+                by_lp_ev: dict[str, Any] = {}
+                for lp in sorted(set(elastic_list)):
+                    if pass_banks and lp in pass_banks:
+                        _load_bank_into_model_(lp)
+                    by_lp_ev[f"P{lp}"] = evaluate_multipass_fsdp(
+                        wrap, val_ds, [1, 2, 4, 8], args.val_seqs, rank, world, device, active_loop_passes=lp
+                    )
+                ev["by_loop_passes"] = by_lp_ev
+                if pass_banks and max_loop_passes in pass_banks:
+                    _load_bank_into_model_(max_loop_passes)
             ev_hard = evaluate_multipass_fsdp(wrap, val_hard_ds, eval_ks, val_hard_ds.n_seqs, rank, world, device) if val_hard_ds is not None else None
             if is_main(rank):
                 tel = wrap.m.collect_telemetry()
@@ -915,7 +1040,18 @@ def main() -> None:
 
         if step_1 % args.save_every == 0 or step_1 == total_steps:
             tag = "final" if step_1 == total_steps else f"step{step_1}"
-            save_fsdp_bf16_checkpoint(args.out_dir, wrap, args.model, rank, step_1, tag=tag, extra_only=args.freeze_backbone)
+            by_pass_export = None
+            if pass_banks:
+                by_pass_export = {
+                    str(lp): wrap.m.export_extra_state_dict(
+                        {bk: bp.detach().float().cpu().contiguous() for bk, bp in pass_banks[lp].items()}
+                    )
+                    for lp in sorted(pass_banks)
+                }
+            save_fsdp_bf16_checkpoint(
+                args.out_dir, wrap, args.model, rank, step_1, tag=tag,
+                extra_only=args.freeze_backbone, by_pass_states=by_pass_export,
+            )
             if is_main(rank):
                 print(f"[ckpt] saved ckpt_{tag}", flush=True)
 
