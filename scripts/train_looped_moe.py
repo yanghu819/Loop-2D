@@ -445,6 +445,7 @@ def main() -> None:
     p.add_argument("--core-att-only", action="store_true", help="Keep ONLY g_h_core_att in attnres_2d_minimal (12 scalars at P=1, 24 at P=2, 36 at P=3)")
     p.add_argument("--keep-ws", action="store_true", help="Keep Pass-0 g_h_msg0 (48 scalars) in attnres_2d_minimal at P=1 to wake dormant Core MessageGates")
     p.add_argument("--freeze-moe-experts", action="store_true", help="Freeze sparse MoE expert matrices while training all exact-BF16 Attention/Router/MessageGate/Norm/Query/2D-AttnRes weights")
+    p.add_argument("--freeze-moe-routers", action="store_true", help="Freeze MoE TopK router weights/biases (.mlp.gate.) and embed/lm_head to prevent coding/tool/STEM expert routing drift")
     p.add_argument("--freeze-global-attn", action="store_true", help="Freeze Global Full-Attention layers' self_attn, {q,k,v}_input_layernorm, and attention_input to preserve 256K-512K multi-needle QK sharpness")
     p.add_argument("--freeze-attnres-global", action="store_true", help="Also freeze mlp_input/final_input AttnRes queries on Global Full-Attention layers")
     p.add_argument("--lock-global-carry", action="store_true", help="Keep Core Global-Attention carry gates (g_h_core_att, g_h_msg_pool[...,:3], g_h_msg0[:,:3]) locked at 0")
@@ -700,7 +701,7 @@ def main() -> None:
         for raw_name, param in wrap.named_parameters():
             if not wrapped_to_clean_key(raw_name).startswith(AttnRes2DLoopedMoE.EXTRA_PREFIXES):
                 param.requires_grad_(False)
-    elif args.freeze_moe_experts or args.freeze_global_attn:
+    elif args.freeze_moe_experts or args.freeze_moe_routers or args.freeze_global_attn:
         global_lids = {i for i in range(cfg.num_hidden_layers) if not cfg.is_sliding_layer(i)}
         global_attn_subs = [
             ".self_attn.",
@@ -716,6 +717,8 @@ def main() -> None:
         for raw_name, param in wrap.named_parameters():
             cname = wrapped_to_clean_key(raw_name)
             if args.freeze_moe_experts and ".mlp.experts." in cname:
+                param.requires_grad_(False)
+            elif args.freeze_moe_routers and (".mlp.gate." in cname or cname.startswith(("model.embed_tokens.", "lm_head."))):
                 param.requires_grad_(False)
             elif args.freeze_global_attn and cname.startswith("model.layers."):
                 lid = int(cname.split(".")[2])
