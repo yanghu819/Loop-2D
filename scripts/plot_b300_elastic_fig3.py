@@ -95,7 +95,7 @@ def generate_elastic_fig3(out_png: Path, out_pdf: Path | None = None, runs_dir: 
 
     elastic_pts: dict[int, tuple[float, float, float]] = {}
     for p in (1, 2, 3, 4):
-        m = _pick_best(runs_dir, [f"eval_b300_elastic_p{p}_pf4_comp", f"eval_b300_elastic_p{p}_comp"])
+        m = _pick_best(runs_dir, [f"eval_b300_omni_elastic_p{p}_comp", f"eval_b300_elastic_v2_p{p}_pf3_comp", f"eval_b300_elastic_p{p}_pf4_comp", f"eval_b300_elastic_p{p}_comp"])
         if m is not None:
             elastic_pts[p] = m
 

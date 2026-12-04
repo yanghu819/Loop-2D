@@ -134,10 +134,10 @@ def generate_fig2(out_png: Path, out_pdf: Path | None = None, runs_dir: Path | N
 
     # Strictly post-fix authoritative evaluation tags only; newer SOTA / Global-Attn-fixed tags overlay per suite!
     arm_groups = [
-        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2", "b300_max_p3_grid_kl_gfix", "b300_p3_mrcr_math_sota", "b300_p3_mrcr_math_sota_pf2", "b300_p3_mrcr_pure_global", "b300_elastic_p3_pf3", "b300_elastic_p3_pf4", "b300_omni_p3_pf2", "b300_omni_p3_pf3"), "Loop-2D P=3 (2D)", TPS_OURS[3], C_OURS, "*"),
-        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_max_p2_grid_kl_gfix", "b300_p2_mrcr_math_sota", "b300_p2_mrcr_math_sota_pf2", "b300_p2_mrcr_pure_global", "b300_elastic_p2_pf3", "b300_elastic_p2_pf4", "b300_omni_p2_pf2", "b300_omni_p2_pf3"), "Loop-2D P=2 (2D)", TPS_OURS[2], C_OURS, "*"),
+        (("b300_max_p3_grid_kl", "b300_max_p3_grid_kl_v2", "b300_max_p3_grid_kl_gfix", "b300_p3_mrcr_math_sota", "b300_p3_mrcr_math_sota_pf2", "b300_p3_mrcr_pure_global", "b300_elastic_p3_pf3", "b300_elastic_p3_pf4", "b300_omni_p3_pf2", "b300_omni_p3_pf3", "b300_omni_elastic_p3_pf2", "b300_omni_elastic_p3_pf3"), "Loop-2D P=3 (2D)", TPS_OURS[3], C_OURS, "*"),
+        (("b300_max_p2_grid_kl", "b300_max_p2_grid_kl_v2", "b300_max_p2_grid_kl_gfix", "b300_p2_mrcr_math_sota", "b300_p2_mrcr_math_sota_pf2", "b300_p2_mrcr_pure_global", "b300_elastic_p2_pf3", "b300_elastic_p2_pf4", "b300_omni_p2_pf2", "b300_omni_p2_pf3", "b300_omni_elastic_p2_pf2", "b300_omni_elastic_p2_pf3"), "Loop-2D P=2 (2D)", TPS_OURS[2], C_OURS, "*"),
         (("b300_cart_p2_96b_v2",),                                      "Cartridge P=2 (96B)", TPS_OURS[2], C_CART, "D"),
-        (("b300_true_p1_2d_pf2", "b300_p1_frontier_s3", "b300_p1_frontier_s3_pf3", "b300_p1_frontier_s4_pf3", "b300_elastic_p1_pf3", "b300_elastic_p1_pf4"), "Loop-2D P=1 (2D)", TPS_OURS[1], C_OURS, "*"),
+        (("b300_true_p1_2d_pf2", "b300_p1_frontier_s3", "b300_p1_frontier_s3_pf3", "b300_p1_frontier_s4_pf3", "b300_elastic_p1_pf3", "b300_elastic_p1_pf4", "b300_omni_elastic_p1_pf2", "b300_omni_elastic_p1_pf3"), "Loop-2D P=1 (2D)", TPS_OURS[1], C_OURS, "*"),
     ]
     loaded_arms: list[tuple[str, str, float, str, str, dict[str, float]]] = []
     for tags, lbl, tps, col, mk in arm_groups:

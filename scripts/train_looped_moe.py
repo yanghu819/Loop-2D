@@ -804,7 +804,10 @@ def main() -> None:
         if wrap.m.has_carry:
             if elastic_list:
                 eff_k = max(args.passes, 6) if step_lp == 1 else (max(2, args.passes - 1) if step_lp >= 3 else args.passes)
-                eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
+                if step_lp >= 4 and train_ds.seq_len >= 32768:
+                    eff_bp = 1
+                else:
+                    eff_bp = min(eff_k, max(args.backprop_last, 3) if step_lp == 1 else args.backprop_last)
             else:
                 eff_k, eff_bp = args.passes, args.backprop_last
         else:
