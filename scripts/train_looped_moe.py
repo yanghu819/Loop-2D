@@ -808,9 +808,11 @@ def main() -> None:
                 if mk in bank:
                     bank[mk].zero_()
             if "g_h_core_att" in bank and bank["g_h_core_att"].shape[0] >= 12:
-                bank["g_h_core_att"][[4, 5, 11]] = 0.0
+                bank["g_h_core_att"][[5, 11]] = 0.0
+            if "g_h_core_mlp" in bank and bank["g_h_core_mlp"].shape[0] >= 12:
+                bank["g_h_core_mlp"][[5, 11]] = 0.0
             if "g_h_msg_pool" in bank and bank["g_h_msg_pool"].shape[0] >= 12:
-                bank["g_h_msg_pool"][[5, 11], :, :3] = 0.0
+                bank["g_h_msg_pool"][[5, 11]] = 0.0
 
     def _load_bank_into_model_(lp_val: int) -> None:
         if lp_val not in pass_banks:
@@ -968,9 +970,11 @@ def main() -> None:
                     if mk in cur_bank and cur_bank[mk].grad is not None:
                         cur_bank[mk].grad.zero_()
                 if "g_h_core_att" in cur_bank and cur_bank["g_h_core_att"].grad is not None:
-                    cur_bank["g_h_core_att"].grad[[4, 5, 11]] = 0.0
+                    cur_bank["g_h_core_att"].grad[[5, 11]] = 0.0
+                if "g_h_core_mlp" in cur_bank and cur_bank["g_h_core_mlp"].grad is not None:
+                    cur_bank["g_h_core_mlp"].grad[[5, 11]] = 0.0
                 if "g_h_msg_pool" in cur_bank and cur_bank["g_h_msg_pool"].grad is not None:
-                    cur_bank["g_h_msg_pool"].grad[[5, 11], :, :3] = 0.0
+                    cur_bank["g_h_msg_pool"].grad[[5, 11]] = 0.0
             eps_ps = [p for g in active_opt_extra.param_groups for p in g["params"] if p.grad is not None]
             if eps_ps:
                 torch.nn.utils.clip_grad_norm_(eps_ps, 1.0)
