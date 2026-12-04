@@ -2,12 +2,18 @@
 
 **Folding vertical loop passes into horizontal zero-KV cross-token recurrence via one shared Attention Residual pool + a 1-line contractive forgetting gate $\lambda$ across Core layers $[L/4, 3L/4]$.**
 
-> **TL;DR** — Standard Looped Transformers buy reasoning accuracy by repeating their Core $P$ times vertically *inside* one token (multiplying KV cache and slashing decode `tok/s`), then throw that deep reasoning state away at the next token. **`Loop-2D`** feeds token $t-1$'s deep hidden state $H_{t-1}$ (captured at $3L/4$ through a 1-line contractive gate $\lambda$) directly into token $t$'s shared RMSNorm-key softmax residual pool, and distills deeper $P_{\text{teacher}} \in \{4, 5\}$ passes into shallower $P \in \{1, 2, 3\}$ execution — delivering **`+0 B` extra KV cache**, **100% standard `AdamW`**, **exact `0.00e+00` step-0 bit-identity**, **an ultra-minimal `96–480 B` Core-Only family (`0`-param analytic $\lambda$, `50%`-layer Half-Model Jacobi)**, and **strict Pareto dominance in Official Day-0 `vLLM` throughput (`tok/s`) and end-to-end solve latency (`s/problem`) against untouched `Stock` baselines**.
+> **TL;DR** — Standard Looped Transformers buy reasoning accuracy by repeating their Core $P$ times vertically *inside* one token (multiplying KV cache and slashing decode `tok/s`), then throw that deep reasoning state away at the next token. **`Loop-2D`** feeds token $t-1$'s deep hidden state $H_{t-1}$ (captured at $3L/4$ through a 1-line contractive gate $\lambda$) directly into token $t$'s shared RMSNorm-key softmax residual pool, with **`+0 B` extra KV cache** (packing carry states into unused ShortConv padding channels across Automatic Prefix Caching multi-turn episodes) and **100% standard `AdamW`**. On **NVIDIA Blackwell `B300`**, **one single unified `Any-P` (`P = 1, 2, 3, 4`) `VarLoop-2D` checkpoint (`19.0 GB` NVFP4 + `24.27 KB` `attnres_2d_extra.pt`, zero weight reloading across `--loop-passes 1..4`)** advances the paired same-GPU Pareto frontier against untouched Official `Stock` (`TML-d24-varloop`) across **Multi-Turn Agentic Suites (`BFCL v4`, `τ²-bench v2`, `SWE-bench Verified`)**, **Official Long-Context (`131K GPQA-Diamond`, `256K GraphWalks`, `512K MRCR v2`)**, and **`32k` Competition Math (`AIME 24/25/26 + AMC 23`)**.
 
 <p align="center">
-  <img src="assets/fig0_hero_accuracy_vs_tps.png" width="99%" alt="Loop-2D Accuracy vs Official Day-0 vLLM Speed (TPS) & End-to-End Solve Time on 26.4B Inkling VarLoop" />
-  <br>
-  <em>Unified <code>Loop-2D</code> Max-Accuracy &amp; Core-Only Minimalist Pareto frontier on Official Day-0 <code>vLLM</code> (<code>NVFP4 + MXFP8 + CUDAGraph</code>, <code>B = 1</code> on 140 GiB Hopper SM90, <code>+0 B</code> extra KV cache, strictly apple-to-apple against untouched <code>Stock</code>): <code>Loop-2D P = 1</code> reaches <strong>83.89%</strong> AIME with just <strong>480 B</strong> scalars (<code>82.08%</code> AIME 26 &gt; <code>Stock P = 3</code>, <code>98.12%</code> AMC 23, <code>88.27%</code> Pooled) at <code>323.4 tok/s</code> (<code>36.9 s/problem</code> — <strong>1.22× faster</strong> and <strong>+17.08% higher</strong> than <code>Stock P = 1</code>); <code>Loop-2D P = 2</code> reaches <strong>87.36%</strong> AIME / <strong>100.00%</strong> AMC 23 at <code>216.5 tok/s</code> (beating <code>Stock P = 4</code> on AIME 25 and <code>Stock P = 3</code> by <strong>+1.39%</strong> at <strong>1.30× faster TPS</strong>), while Zero-<code>ws</code> <code>P = 2</code> reaches <strong>86.39%</strong> AIME (&gt; <code>Stock P = 3</code>) at <strong>226.5 tok/s</strong> (<strong>98.2%</strong> of untouched <code>Stock P = 2</code>, <strong>1.36× faster</strong> than <code>Stock P = 3</code>); and <code>Loop-2D P = 3</code> reaches <strong>88.61%</strong> AIME (<code>100.00%</code> AMC 23, <code>92.12%</code> Pooled; <strong>87.92%</strong> AIME with just <strong>672 B</strong> at <code>PF = 1</code>) at <code>165.6 tok/s</code> (<strong>99.3%</strong> of untouched <code>Stock P = 3</code>, surpassing <code>Stock P = 4</code>'s <code>88.06%</code> at <strong>1.27× faster TPS</strong>).</em>
+  <img src="assets/fig0_b300_pareto_frontier.png" width="99%" alt="Unified Any-P VarLoop-2D Paired Same-GPU B300 & H200 Pareto Frontier" />
+</p>
+
+<p align="center">
+  <img src="assets/fig1_b300_official_agentic_benchmarks.png" width="99%" alt="Unified Any-P VarLoop-2D on Official Long-Context and Multi-Turn Agentic Benchmarks on NVIDIA B300" />
+</p>
+
+<p align="center">
+  <img src="assets/fig2_b300_elastic_varloop2d.png" width="99%" alt="Unified Elastic VarLoop-2D Train Once Serve Any P=1..4 on NVIDIA B300" />
 </p>
 
 <p align="center">
@@ -50,7 +56,7 @@ Everything in **`2D-AttnRes`** reduces to **two equations** and **exact Core-Onl
 
 3. **Deep-Loop-to-Temporal Folding & Progressive 2D Cascade (`P_{\text{teacher}} \to P_{\text{student}}$):**
    - A frozen stationary deeper teacher ($P_{\text{teacher}} \in \{4, 5\}$) or 2D-aware teacher (`Loop-2D P=3/P=2`) supervises a shallower `Loop-2D` student ($P \in \{1, 2, 3\}$) under `K = 4–8` Jacobi unrolls (`--teacher-model`, pure token KL `--distill-hid-beta 0.0` or dual KL + $3L/4$ cosine).
-   - **Why Progressive 2D Cascade beats Weight Souping on 128-Expert MoEs:** Linearly averaging checkpoints distilled from distinct teachers degrades AIME (`86.81%` soup vs `87.36%` cascade at $P=2$; `85.97%` soup vs `88.61%` at $P=3$) because fine-grained 128-expert router assignments diverge across runs, whereas 2D teacher-to-student distillation aligns expert routing in function space.
+   - **Why Progressive 2D Cascade & Stock-Router-Anchored SWA Tangent WiSE-FT Beat Full-MoE Souping:** Linearly averaging full checkpoints whose 128-expert Top-K routers drifted apart degrades AIME (`86.81%` naive soup vs `87.36%` cascade at $P=2$; `85.97%` vs `88.61%` at $P=3$). Conversely, **freezing 100% of quantized MoE experts, Top-K routers, and Global Full-Attention layers `{5, 11, 17, 23}` bit-exact to `Stock`** (`943 / 1,244` safetensors tensors untouched in `scripts/build_unified_anyp_soup.py`) keeps expert routing strictly invariant, making tangent-space SWA WiSE-FT across the 20 Sliding-Window Attention layers constructive across both multi-turn coding/tool use and 512K recall.
 
 ### Core PyTorch Recipe (See [`loop2d/pool.py`](loop2d/pool.py) & [`loop2d/vllm_plugin_minimal.py`](loop2d/vllm_plugin_minimal.py))
 
@@ -80,7 +86,24 @@ H_next = rmsnorm_unweighted(lam * H_prev + rmsnorm_unweighted(u_3l4))
 
 ## Experimental Results
 
-### 1. 26.4B Looped MoE (`TML-d24-varloop`): Full Pareto Frontier, Minimalist Family & Zero-Shot Science
+### 0. Unified `Any-P` (`P = 1, 2, 3, 4`) Blackwell `B300` Frontier: One Checkpoint Across Multi-Turn Agentic, Long-Context & Math
+
+On `16× NVIDIA B300 SXM6` (`SM100`, Day-0 `vLLM`), **one single unified `Any-P` checkpoint (`b300_unified_anyp_v7_nvfp4`)** serves every deployment loop budget `P = 1, 2, 3, 4` via `--loop-passes P` (`PF = 3`), using **`+0 B` extra KV cache** (`PIECEWISE` CUDAGraph APC carry stored inside unused Prelude `conv_state` padding channels) and a **`24.27 KB`** `attnres_2d_extra.pt` sidecar (`9.22 KB` shared contractive spectrum `theta_lambda` + `3.65 KB` = `912` non-zero fp32 depth-conditioned scalar gates across `by_pass['1'..'4']`, `< 0.00013%` of the `19.0 GB` checkpoint, with `943 / 1,244` backbone tensors **100% bit-exact `Stock`**):
+
+| Checkpoint (`19.0 GB` NVFP4, Paired Same-GPU `a1` GPU 0) | `P` | Decode `tok/s` | `TTFT_2k` | Comp Math Pooled (`1,040`) | BFCL v4 (`N=800`, APC) | τ²-bench v2 (`N=278`, APC) | SWE-bench Verified (`N=155`, APC) | **3-Suite Agentic Mean** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Untouched Official `Stock` (`TML-d24-varloop`) | `1` | `383.18` | `16.66 ms` | `74.71%` (`65.56%` AIME) | `35.75%` | `53.60%` | `51.61%` (`80/155`) | `46.99%` |
+| Untouched Official `Stock` (`TML-d24-varloop`) | `2` | `356.61` | `25.39 ms` | `88.08%` (`83.33%` AIME) | `46.25%` | `80.22%` | `74.84%` (`116/155`) | `67.10%` |
+| Untouched Official `Stock` (`TML-d24-varloop`) | `3` | `256.43` | `34.15 ms` | `90.10%` (`85.83%` AIME) | `45.62%` | `84.53%` | `76.13%` (`118/155`) | `68.76%` |
+| Untouched Official `Stock` (`TML-d24-varloop`) | `4` | `200.43` | `42.63 ms` | `90.96%` (`87.22%` AIME) | `44.12%` | `86.33%` | `74.19%` (`115/155`) | `68.21%` |
+| **`Unified Any-P VarLoop-2D` (`b300_unified_anyp_v7`, `24.27 KB`)** | `1` | `365.27` | `35.73 ms` | **`80.87%` (`74.31%` AIME, `+8.75%`)** | **`37.62%` (`+1.87%`)** | **`69.42%` (`+15.82%`)** | **`60.65%` (`94/155`, `+9.04%`)** | **`55.90%` (`+8.91%`)** |
+| **`Unified Any-P VarLoop-2D` (`b300_unified_anyp_v7`, `24.27 KB`)** | `2` | `304.07` | `76.52 ms` | **`88.37%` (`83.61%` AIME, `+0.29%`)** | **`51.38%` (`411/800`, `+5.13%` SOTA!)** | **`82.73%` (`+2.51%`)** | `72.26%` (`112/155`) | **`68.79%` (`> Stock P=2..4` at `1.19×–1.52×` speed!)** |
+| **`Unified Any-P VarLoop-2D` (`b300_unified_anyp_v7`, `24.27 KB`)** | `3` | `225.22` | `76.60 ms` | **`90.87%` (`86.94%` AIME, `+1.11%`)** | **`44.50%` (`> Stock P=4`)** | `82.73%` (`83.09%` det) | **`74.84%` (`116/155`, `> Stock P=4`)** | `67.36%` |
+| **`Unified Any-P VarLoop-2D` (`b300_unified_anyp_v7`, `24.27 KB`)** | `4` | `179.06` | `102.1 ms` | `90.67%` (`AMC23 = 99.69%`) | `43.00%` (`long_ctx = 46.5%`) | **`86.33%` (`87.77%` det)** | **`76.13%` (`118/155`, `+1.94% > Stock P=4`!)** | **`68.49%` (`+0.28% > Stock P=4`)** |
+
+---
+
+### 1. Controlled H200 Per-`P` Specialist, Minimalist Cartridge (`96–480 B`) & Zero-Shot Science Ablations
 
 All evaluations use exact autoregressive decoding (`n=8` samples/problem on competition math = `1,040` rollouts; `n=2` on MATH-500 = `1,000` rollouts; `n=4` on GPQA-Diamond = `792` rollouts) at `32,768` max tokens for math and `16,384` max tokens for GPQA-Diamond (`T=1.0, top_p=0.95, pp=0.0`).
 
@@ -175,10 +198,10 @@ All throughput and TTFT measurements below compare **untouched Official Day-0 `v
 | **`Loop-2D P=3` (`P=4 → P=3` Folded, Max-Acc)** | **`28.4 KB`** | `86.1 ms` *(`PF=1`)* | **`165.6 tok/s` (`99.3%`)** | **`88.61%`** (**beats `Stock P=4`**) | **`92.12%`** | **`66.1 s`** (`10,954 tok`, **`1.27×` faster vs `Stock P=4`**) |
 | `Stock P=4` | `0 B` | `109.5 ms` | `130.9 tok/s` | `88.06%` | `91.73%` | `84.0 s` (`10,998 tok`) |
 
-**NVIDIA Blackwell `B300 SXM6` (`SM100` + `FA4` + `CUDAGraph`, Day-0 `vLLM v0.34.0rc1`, `B = 1`):** `Loop-2D` (`loop2d/vllm_plugin_minimal.py`) also runs out-of-the-box on 275 GB Blackwell `B300` GPUs with `+0 B` extra KV cache:
-- **`P = 1` (`PF = 1`)**: **`427.1 tok/s` (`max 434.4 tok/s`)**, `2048`-tok TTFT **`19.3 ms`** (`Stock P=1`: `371.0–402.0 tok/s`, `16.8 ms` TTFT)
-- **`P = 2` (`96 B`, `PF = 1`)**: **`328.3–328.8 tok/s` (`96.2%–96.9%` of `Stock P=2`'s `339.3–341.1 tok/s`, `1.30×` faster than `Stock P=3`)**, `2048`-tok TTFT **`27.6 ms`** (`+1.9 ms` vs `Stock P=2`'s `25.7 ms`)
-- **`P = 3` (`144 B`, `PF = 1`)**: **`240.1–243.2 tok/s` (`95.1%–96.3%` of `Stock P=3`'s `252.6 tok/s`, `1.22×` faster than `Stock P=4`'s `197.4 tok/s`)**, `2048`-tok TTFT **`36.5–37.0 ms`** (`+2.3–2.7 ms` vs `Stock P=3`'s `34.2 ms`)
+**Paired Same-GPU NVIDIA Blackwell `B300 SXM6` (`a1` GPU 0, 5-Trial Median, `SM100` + `FA4` + `CUDAGraph`, Day-0 `vLLM`, `+0 B` Extra KV Cache, `64/64` Exact Token Parity):**
+- **`Stock` (`TML-d24-varloop`, `P = 1, 2, 3, 4`)**: Decode **`383.18` *(pre-EOS; `358.37` post-EOS `ignore_eos=True`)* / `356.61` / `256.43` / `200.43 tok/s`**, `2048`-tok TTFT **`16.66` / `25.39` / `34.15` / `42.63 ms`**.
+- **Unified `Any-P VarLoop-2D` (`24.27 KB` `extra.pt`, `P = 1, 2, 3, 4`)**: Decode **`365.27` (`95.3%` of `Stock P=1`, `1.02×` faster than `Stock P=2`) / `304.07` (`1.19×` faster than `Stock P=3`) / `225.22` (`1.12×` faster than `Stock P=4`) / `179.06 tok/s`**, `2048`-tok TTFT **`35.73` (`PF=2`) / `76.52` (`PF=3`, `saved_prelude` skipping `L0..5` on `kp > 0`) / `76.60` (`PF=3`) / `102.1 ms` (`PF=4`)**.
+- **Minimalist `1×D` Zero-`ws` Cartridges (`PF = 1`)**: `P = 2` (`96 B`) runs at **`328.6 tok/s`** (`27.6 ms` `TTFT_2k`); `P = 3` (`144 B`) runs at **`241.6 tok/s`** (`36.8 ms` `TTFT_2k`).
 - **Single-Node `8× B300` FSDP2 Training (`--micro-seqs 2`, `RBA_FSDP_HOLD`)**: **`24.4k tok/s` (`5.4 s/step`)** on 26.4B `TML-d24` (`1.8×` faster than `2×8` H200).
 
 ---
