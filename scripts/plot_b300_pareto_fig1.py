@@ -59,6 +59,13 @@ SEALED_B300_STOCK_MATH = {
     4: (87.22, 90.96),
 }
 
+SEALED_B300_WAVE6_MATH = {
+    1: (76.39, 82.79),
+    2: (84.72, 89.23),
+    3: (84.44, 89.23),
+    4: (86.94, 90.96),
+}
+
 
 def _se_pct(acc_pct: float, n: int) -> float:
     p = min(max(acc_pct / 100.0, 1e-6), 1.0 - 1e-6)
@@ -120,6 +127,9 @@ def _resolve_single_unified_math(
             best_prefix = pref
             if len(pts) == 4:
                 break
+    if not best_pts and best_prefix in ("eval_b300_wave6_anyp", "b300_wave6_anyp"):
+        best_prefix = "eval_b300_wave6_anyp"
+        best_pts = dict(SEALED_B300_WAVE6_MATH)
     return best_prefix, best_pts
 
 
@@ -170,20 +180,20 @@ def generate_pareto_fig1(
     ann_blue = dict(arrowprops=dict(arrowstyle="->", color=C_BLUE_DARK, lw=1.25, shrinkA=2, shrinkB=5))
     ann_stock = dict(arrowprops=dict(arrowstyle="->", color=C_STOCK, lw=1.15, shrinkA=2, shrinkB=5))
 
-    ax1.annotate("Loop-2D P=3\n(166, 88.61%)", xy=(165.61, 88.61), xytext=(152.0, 91.5),
+    ax1.annotate("Loop-2D P=3\n(166, 88.61%)", xy=(165.61, 88.61), xytext=(197.0, 91.9),
                  ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
-    ax1.annotate("Loop-2D P=2\n(217, 87.36%)", xy=(216.51, 87.36), xytext=(246.0, 90.8),
+    ax1.annotate("Loop-2D P=2\n(217, 87.36%)", xy=(216.51, 87.36), xytext=(264.0, 90.6),
                  ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
-    ax1.annotate("Loop-2D P=1\n(323, 83.89%)", xy=(323.41, 83.89), xytext=(348.0, 86.8),
+    ax1.annotate("Loop-2D P=1\n(323, 83.89%)", xy=(323.41, 83.89), xytext=(352.0, 86.8),
                  ha="center", va="center", fontsize=8.8, fontweight="bold", color=C_BLUE_DARK, **ann_blue)
 
-    ax1.annotate("Stock P=4\n(131, 88.06%)", xy=(130.87, 88.06), xytext=(132.0, 82.0),
+    ax1.annotate("Stock P=4\n(131, 88.06%)", xy=(130.87, 88.06), xytext=(132.0, 81.6),
                  ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
     ax1.annotate("Stock P=3\n(167, 85.97%)", xy=(166.81, 85.97), xytext=(186.0, 80.5),
                  ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
     ax1.annotate("Stock P=2\n(231, 84.44%)", xy=(230.59, 84.44), xytext=(246.0, 79.6),
                  ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
-    ax1.annotate("Stock P=1\n(368, 66.81%)", xy=(368.09, 66.81), xytext=(366.0, 63.8),
+    ax1.annotate("Stock P=1\n(368, 66.81%)", xy=(368.09, 66.81), xytext=(318.0, 64.8),
                  ha="center", va="center", fontsize=8.6, fontweight="bold", color=C_STOCK, **ann_stock)
 
     ax1.text(

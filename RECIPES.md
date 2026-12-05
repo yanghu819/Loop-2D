@@ -163,3 +163,29 @@ bash REPRODUCE_BEST_PRACTICES.sh train_minimal_champions
 # on isolated GPUs 0, 2, 4, 6 under identical Official vLLM layer.blend kernels:
 bash REPRODUCE_BEST_PRACTICES.sh vllm_fair_bench
 ```
+
+---
+
+## 6. Unified `Any-P` (`P = 1, 2, 3, 4`) Blackwell `B300` End-to-End Training & Standalone Figure Reproduction
+
+```bash
+# 1. Pack 100% pure Stock on-policy 32K dataset (0 off-policy sft_* pillars, 0 eval 13-gram leaks):
+python3 scripts/pack_wave5_omni_32k.py --pure-onpolicy --out-dir data/packed_wave6_pure_onpolicy_32k
+
+# 2. End-to-end 16x B300 FSDP2 Unified Any-P training (--ws-p1-only: Zero-ws at P >= 2, Stock-frozen experts/routers/Global-Attn):
+torchrun --nnodes=2 --nproc_per_node=8 scripts/train_looped_moe.py \
+  --model /path/to/TML-d24-varloop-fp32exact --init-extra runs/wave6_init_extra.pt \
+  --teacher-model /path/to/TML-d24-varloop-fp32exact --teacher-mode std \
+  --elastic-passes 1,2,3,4,1,2,3 --elastic-teacher-passes 4,4,3,4,3,3,3 \
+  --per-pass-scalars --clean-deep-passes --ws-p1-only --deep-ws-clamp 0,0 \
+  --deep-pass-pure-kl --deep-pass-kl-alpha 1.0 \
+  --lock-prelude-gates --lock-postlude-gates --lock-global-carry \
+  --freeze-moe-experts --freeze-moe-routers --freeze-global-attn --freeze-attnres-global --freeze-prelude-postlude \
+  --distill-kl-alpha 0.70 --distill-kl-temp 1.0 --distill-hid-beta 0.0 \
+  --data-dir data/packed_wave6_pure_onpolicy_32k --out-dir runs/b300_wave6_clean_anyp \
+  --loop-passes 4 --passes 4 --backprop-last 2 --total-tokens 33030144 --global-seqs-per-step 16 --micro-seqs 1
+
+# 3. Export NVFP4 + 35.14 KB attnres_2d_extra.pt and render standalone B300 Figures 1, 2, and 3:
+python3 scripts/export_vllm_nvfp4.py --base-nvfp4 /path/to/model_varloop --hf-dir runs/b300_wave6_clean_anyp/ckpt_final --out-dir nvfp4_exports/b300_wave6_anyp_nvfp4 --keep-base-experts
+python3 scripts/plot_b300_pareto_fig1.py && python3 scripts/plot_b300_official_agentic_fig2.py && python3 scripts/plot_b300_elastic_fig3.py
+```

@@ -1,4 +1,4 @@
-"""Ultra-Minimal Official Day-0 vLLM Plugin for Loop-2D (`< 485` lines).
+"""Ultra-Minimal Official Day-0 vLLM Plugin for Loop-2D (`837` lines).
 
 By applying Occam's Razor across the entire Loop-2D stack:
   1. Unified 1-Vector Carry (`1 x D` H_{t-1} for ALL P = 1, 2, 3..5 -- zero `ws_state`, zero 3-track Grid),

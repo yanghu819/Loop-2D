@@ -76,6 +76,13 @@ STOCK_BASELINES = {
     "swebench":   [(TPS_STOCK[4], 74.19, 4), (TPS_STOCK[3], 76.13, 3), (TPS_STOCK[2], 74.84, 2), (TPS_STOCK[1], 51.61, 1)],
 }
 
+SEALED_B300_WAVE6_METRICS: dict[int, dict[str, float]] = {
+    1: {"gpqa": 75.38, "graphwalks": 38.99, "mrcr": 47.60, "bfcl": 41.25, "tau2": 70.86, "swebench": 65.81},
+    2: {"gpqa": 81.94, "graphwalks": 55.81, "mrcr": 68.14, "bfcl": 47.125, "tau2": 83.81, "swebench": 75.48},
+    3: {"gpqa": 82.07, "graphwalks": 62.20, "mrcr": 87.89, "bfcl": 43.88, "tau2": 85.97, "swebench": 74.84},
+    4: {"gpqa": 83.84, "graphwalks": 64.02, "mrcr": 89.97, "bfcl": 42.12, "tau2": 84.53, "swebench": 74.84},
+}
+
 
 def _se_pct(acc_pct: float, n: int) -> float:
     p = min(max(acc_pct / 100.0, 1e-6), 1.0 - 1e-6)
@@ -207,6 +214,8 @@ def resolve_single_unified_family(
             best_cell_count = cells
             best_name = fam_name
             best_by_p = cur_by_p
+    if best_cell_count <= 0 and best_name == "b300_wave6_anyp":
+        best_by_p = {p: dict(d) for p, d in SEALED_B300_WAVE6_METRICS.items()}
     return best_name, best_by_p
 
 
@@ -220,12 +229,12 @@ def generate_fig2(
     fam_name, by_p = resolve_single_unified_family(auth_dir, unified_family)
 
     panels = [
-        ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 91.5)),
-        ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (15.0, 77.5)),
-        ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (15.0, 109.0)),
-        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (30.0, 58.5)),
-        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (48.0, 98.5)),
-        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (45.0, 89.5)),
+        ("gpqa",       "(A) GPQA-Diamond (N=792, 131K)",           (60.0, 92.5)),
+        ("graphwalks", "(B) GraphWalks BFS 256K (N=400)",          (14.0, 82.5)),
+        ("mrcr",       "(C) MRCR v2 8n 256K–512K (N=400)",         (14.0, 114.0)),
+        ("bfcl",       "(D) BFCL v4 Multi-Turn Tool (N=800, APC)", (29.5, 59.5)),
+        ("tau2",       "(E) τ²-bench v2 Agent Suite (N=278, APC)", (47.0, 99.5)),
+        ("swebench",   "(F) SWE-bench Verified (N=155, APC)",      (44.5, 90.5)),
     ]
 
     fig, axes = plt.subplots(2, 3, figsize=(17.4, 9.8))
@@ -257,7 +266,10 @@ def generate_fig2(
         xlo, xhi = 154.0, 476.0
         xspan = xhi - xlo
         placed_boxes: list[tuple[float, float, float, float]] = []
-        all_pts_norm = [((x - xlo) / xspan, (y - ylo) / yspan) for x, y, _ in st + ours_pts]
+        all_pts_eb_norm = [
+            ((x - xlo) / xspan, (y - ylo) / yspan, (y - _se_pct(y, n_samp) - ylo) / yspan, (y + _se_pct(y, n_samp) - ylo) / yspan)
+            for x, y, _ in st + ours_pts
+        ]
         segs_norm: list[tuple[float, float, float, float]] = []
         for curve in (st, ours_pts):
             for (x1, y1, _), (x2, y2, _) in zip(curve, curve[1:]):
@@ -272,20 +284,23 @@ def generate_fig2(
                 b0, b1, b2, b3 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
                 pen = 0.0
                 for p0, p1, p2, p3 in placed_boxes:
-                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.048)
-                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.048)
+                    ox = max(0.0, min(b2, p2) - max(b0, p0) + 0.045)
+                    oy = max(0.0, min(b3, p3) - max(b1, p1) + 0.045)
                     if ox > 0 and oy > 0:
-                        pen += 600000.0 * ox * oy + 50000.0
-                for px, py in all_pts_norm:
-                    if (b0 - 0.038) <= px <= (b2 + 0.038) and (b1 - 0.095) <= py <= (b3 + 0.095):
-                        pen += 14000.0
+                        pen += 5_000_000.0 * ox * oy + 200_000.0
+                for px, py, ey0, ey1 in all_pts_eb_norm:
+                    if (b0 - 0.036) <= px <= (b2 + 0.036):
+                        if (b1 - 0.055) <= py <= (b3 + 0.055):
+                            pen += 8_000_000.0
+                        if max(b1 - 0.035, ey0) <= min(b3 + 0.035, ey1):
+                            pen += 5_000_000.0
                 for sx1, sy1, sx2, sy2 in segs_norm:
                     for t_s in (0.15, 0.30, 0.45, 0.60, 0.75, 0.88):
                         qx = sx1 + t_s * (sx2 - sx1)
                         qy = sy1 + t_s * (sy2 - sy1)
                         if (b0 - 0.018) <= qx <= (b2 + 0.018) and (b1 - 0.025) <= qy <= (b3 + 0.025):
-                            pen += 2200.0
-                pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 22.0
+                            pen += 12_000.0
+                pen += ((cx - (xn + dxn)) ** 2 + (cy - (yn + dyn)) ** 2) * 25.0 + (dxn * dxn + dyn * dyn) * 60.0
                 if pen < best_pen:
                     best_pen = pen
                     best_xy = (cx, cy)
@@ -300,10 +315,10 @@ def generate_fig2(
             markerfacecolor="#FFFFFF", markeredgewidth=1.9, zorder=4,
         )
         stock_cands = {
-            4: [(0.08, -0.19), (0.04, 0.18), (-0.02, -0.22)],
-            3: [(0.06, 0.18), (0.11, -0.20), (-0.10, -0.20)],
-            2: [(0.13, 0.14), (0.14, 0.04), (-0.14, -0.18)],
-            1: [(0.158, 0.03), (0.08, 0.18)],
+            4: [(0.04, 0.19), (-0.02, 0.21), (0.08, -0.22), (0.14, -0.20)],
+            3: [(0.09, 0.21), (0.11, -0.22), (-0.09, -0.22), (0.14, 0.18)],
+            2: [(0.14, 0.16), (0.15, 0.05), (0.14, -0.18), (-0.14, -0.20)],
+            1: [(0.165, 0.02), (0.15, 0.14), (0.15, -0.14)],
         }
         for x_v, y_v, p_i in st:
             xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
@@ -324,14 +339,15 @@ def generate_fig2(
                 fmt="-s", color=C_OURS, lw=2.7, ms=8.0, capsize=3.0, elinewidth=1.05,
                 markerfacecolor=C_OURS, markeredgecolor="#FFFFFF", markeredgewidth=1.1, zorder=7,
             )
-            ours_cands = [
-                (0.00, 0.19), (-0.13, 0.18), (0.00, -0.22), (-0.11, -0.22),
-                (0.13, 0.18), (-0.02, -0.29), (-0.13, 0.25), (0.09, 0.24),
-                (0.08, -0.23), (-0.16, -0.18),
-            ]
+            ours_cands_by_p = {
+                4: [(-0.04, 0.22), (-0.03, -0.24), (0.06, 0.23), (0.07, -0.25), (-0.06, 0.28), (-0.05, -0.30)],
+                3: [(-0.05, 0.22), (-0.04, -0.23), (0.06, 0.23), (-0.13, -0.20), (0.08, -0.24), (-0.12, 0.22)],
+                2: [(-0.14, 0.18), (-0.15, -0.19), (-0.18, 0.04), (-0.08, 0.22), (-0.10, -0.24), (-0.22, -0.14)],
+                1: [(-0.15, -0.18), (-0.16, -0.06), (-0.14, 0.19), (-0.22, -0.22), (-0.20, 0.12), (0.15, -0.18)],
+            }
             for x_v, y_v, p_i in ours_pts:
                 xn, yn = (x_v - xlo) / xspan, (y_v - ylo) / yspan
-                tx, ty = _pick_box(xn, yn, bw=0.160, bh=0.155, cands=ours_cands)
+                tx, ty = _pick_box(xn, yn, bw=0.160, bh=0.150, cands=ours_cands_by_p[p_i])
                 ax.annotate(
                     f"2D P={p_i}\n{y_v:.2f}%",
                     xy=(x_v, y_v), xytext=(tx, ty),

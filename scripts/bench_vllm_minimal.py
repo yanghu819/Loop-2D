@@ -79,7 +79,7 @@ def main() -> None:
     ap.add_argument("--tag", type=str, default="loop2d_bench")
     ap.add_argument("--num-passes", "--loop-passes", dest="num_passes", type=int, required=True)
     ap.add_argument("--stock", action="store_true")
-    ap.add_argument("--minimal-plugin", action="store_true", help="Use <485-line loop2d.vllm_plugin_minimal")
+    ap.add_argument("--minimal-plugin", action="store_true", help="Use 837-line loop2d.vllm_plugin_minimal")
     ap.add_argument("--ultramini-smoke", action="store_true", help="Synthesize 12*P-scalar Core-Only 1xD extra.pt")
     ap.add_argument("--zero-gate-smoke", action="store_true", help="Synthesize 0-gate extra.pt for exact parity check")
     ap.add_argument("--extra-path", "--extra", dest="extra_path", type=Path, default=None)

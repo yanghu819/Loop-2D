@@ -138,8 +138,8 @@ def generate_elastic_fig3(
             return xlo_p + best[0] * xs_p, ylo_p + best[1] * ys_p
 
         st_cands = [
-            (0.06, -0.15), (-0.06, -0.15), (0.11, -0.02), (-0.11, -0.02),
-            (0.06, 0.15), (-0.06, 0.15),
+            (0.08, -0.16), (-0.08, -0.16), (0.12, -0.03), (-0.12, -0.03),
+            (0.08, 0.17), (-0.08, 0.17),
         ]
         for idx_i, (xv, yv) in enumerate(st_pts, start=1):
             tx, ty = _pick((xv - xlo_p) / xs_p, (yv - ylo_p) / ys_p, bw=0.17, bh=0.11, cands=st_cands)
@@ -150,8 +150,8 @@ def generate_elastic_fig3(
             )
 
         ou_cands = [
-            (0.00, 0.17), (-0.11, 0.16), (0.11, 0.16), (0.00, -0.18),
-            (-0.12, -0.17), (0.12, -0.17), (-0.13, 0.02), (0.13, 0.02),
+            (-0.09, 0.19), (0.09, 0.19), (-0.11, -0.19), (0.11, -0.19),
+            (-0.13, 0.04), (0.13, 0.04), (0.00, 0.22), (0.00, -0.22),
         ]
         for xv, yv, txt, tcol, fcol, ecol in ou_pts:
             tx, ty = _pick((xv - xlo_p) / xs_p, (yv - ylo_p) / ys_p, bw=0.27, bh=0.125, cands=ou_cands)
@@ -192,7 +192,7 @@ def generate_elastic_fig3(
             )
 
     _place_panel_labels(
-        ax1, 0.72, 4.28, 70.5, 96.2,
+        ax1, 0.72, 4.28, 67.5, 97.8,
         [(float(p), SEALED_B300_STOCK_MATH[p][1]) for p in x_ticks],
         ou_math_labels,
     )
@@ -203,7 +203,7 @@ def generate_elastic_fig3(
     ax1.set_xticks(x_ticks)
     ax1.set_xticklabels(x_labels, fontsize=8.7)
     ax1.set_xlim(0.72, 4.28)
-    ax1.set_ylim(70.5, 96.2)
+    ax1.set_ylim(67.5, 97.8)
 
     # =========================================================================
     # PANEL (B): Multi-Turn Agentic Frontier Across P = 1..4 (BFCL / SWE / τ²)
