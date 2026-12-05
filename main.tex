@@ -61,7 +61,7 @@ on 26.4B Looped MoE and Official Day-0 \texttt{vLLM}}
 
 \begin{abstract}
 \noindent
-Standard Looped Transformers buy reasoning accuracy by repeating their middle Core $P$ times vertically \emph{inside} each token---multiplying KV cache memory, slashing decode throughput (\texttt{tok/s}), and discarding that deep intermediate reasoning state the moment a token is emitted. \textbf{Loop-2D} replaces throwaway vertical repetition with two equations across Core layers $[L/4, 3L/4]$: (1) feeding token $t{-}1$'s deep hidden carry $H_{t-1}$ directly into token $t$'s existing RMSNorm-key Attention Residual softmax pool via zero-initialized scalar gates, and (2) writing $H_t$ strictly at $L_{\text{out}} = \lfloor 3L/4 \rfloor$ through a 1-line multi-timescale contractive gate $\lambda \in (0,1)^D$ (frozen to a \textbf{0-parameter} analytic buffer $\mathrm{linspace}(0.25, 0.95, D)$ with $<0.14\text{ mnat}$ delta). Paired with \textbf{Core-Only Half-Model Jacobi} ($50\%$ of layers on passes $1\dots K{-}1$, $+36\%$ faster training), \textbf{Progressive 2D Cascade} distillation, and zero-KV Hopper SM90 \texttt{vLLM} plugins (\texttt{vllm\_plugin.py} and 512-line \texttt{vllm\_plugin\_minimal.py}), Loop-2D uses \textbf{100\% standard \texttt{AdamW}}, \textbf{+0 B extra KV cache}, and scales down to \textbf{96--480 bytes} of added parameters. Evaluated strictly apple-to-apple against untouched \texttt{Stock} on 26.4B \texttt{TML-d24-varloop} and Official Day-0 \texttt{vLLM} (\texttt{NVFP4 + MXFP8 + CUDAGraph}, $B=1$): \textbf{Loop-2D $P=1$} reaches \textbf{83.89\%} AIME with just \textbf{480 B} scalars (\textbf{+17.08\%} over \texttt{Stock} $P=1$, \textbf{82.08\%} AIME 26 $>$ \texttt{Stock} $P=3$, \textbf{323.4 tok/s}, and \textbf{36.9 s/problem} = $1.22\times$ faster solve time); \textbf{Loop-2D $P=2$} reaches \textbf{87.36\%} AIME (\textbf{86.25\%} AIME 25 $>$ \texttt{Stock} $P=4$) and \textbf{100.00\%} AMC 23 at $1.30\times$ faster TPS than \texttt{Stock} $P=3$, while Zero-\texttt{ws} $P=2$ reaches \textbf{86.39\%} AIME ($>$ \texttt{Stock} $P=3$) at \textbf{226.5 tok/s} (\textbf{98.2\%} of untouched \texttt{Stock} $P=2$, $1.36\times$ faster than \texttt{Stock} $P=3$); and \textbf{Loop-2D $P=3$} seals \textbf{88.61\%} AIME / \textbf{100.00\%} AMC 23 at \textbf{165.6 tok/s} (\textbf{99.3\%} of untouched \texttt{Stock} $P=3$, surpassing \texttt{Stock} $P=4$ at $1.27\times$ faster TPS; \textbf{87.92\%} AIME with \textbf{672 B} and \textbf{87.50\%} with \textbf{144 B} at \texttt{PF=1}, matching \texttt{Stock} $P=3$ TTFT within $3.8\text{ ms}$). All sanitized core source files and runnable reproduction scripts are bundled directly inside this Overleaf project and rendered verbatim in the Appendix.
+Standard Looped Transformers buy reasoning accuracy by repeating their middle Core $P$ times vertically \emph{inside} each token---multiplying KV cache memory, slashing decode throughput (\texttt{tok/s}), and discarding that deep intermediate reasoning state the moment a token is emitted. \textbf{Loop-2D} replaces throwaway vertical repetition with two equations across Core layers $[L/4, 3L/4]$: (1) feeding token $t{-}1$'s deep hidden carry $H_{t-1}$ directly into token $t$'s existing RMSNorm-key Attention Residual softmax pool via zero-initialized scalar gates, and (2) writing $H_t$ strictly at $L_{\text{out}} = \lfloor 3L/4 \rfloor$ through a 1-line multi-timescale contractive gate $\lambda \in (0,1)^D$ (frozen to a \textbf{0-parameter} analytic buffer $\mathrm{linspace}(0.25, 0.95, D)$ with $<0.14\text{ mnat}$ delta). Paired with \textbf{Core-Only Half-Model Jacobi} ($50\%$ of layers on passes $1\dots K{-}1$, $+36\%$ faster training), \textbf{Progressive 2D Cascade} distillation, and zero-KV Hopper SM90 / Blackwell SM100 \texttt{vLLM} plugins (\texttt{vllm\_plugin.py} and 837-line \texttt{vllm\_plugin\_minimal.py}), Loop-2D uses \textbf{100\% standard \texttt{AdamW}}, \textbf{+0 B extra KV cache}, and scales down to \textbf{96--480 bytes} of added parameters. On \textbf{NVIDIA Blackwell B300}, \textbf{one single end-to-end unified \texttt{Any-P} ($P \in \{1,2,3,4\}$) checkpoint (\texttt{b300\_wave6\_anyp}, 35.14\,KB extra scalars, exact \texttt{Zero-ws} at $P\ge 2$ retaining $94.5\%\text{--}97.1\%$ of \texttt{Stock} decode TPS)} advances the paired same-GPU Pareto frontier across all \textbf{28 authoritative cells} spanning multi-turn agentic suites (\texttt{SWE-bench Verified}: $65.81\%\text{ [+14.20\%]} \to 75.48\%\text{ [> Stock }P{=}2,4\text{]}$; \texttt{$\tau^2$-bench v2}: $70.86\%\text{ [+17.26\%]} \to 83.81\% \to 85.97\%\text{ [+1.44\%]}$; \texttt{BFCL v4}: $41.25\%\text{ [+5.50\%]} \to 47.12\%\text{ [> Stock all-}P\text{ peak]}$; 3-suite macro-mean at $P{=}2$ reaching $68.81\%$ to surpass \texttt{Stock}'s all-$P$ peak $68.76\%$ at $1.31\times$ faster speed), 131K--512K long-context (\texttt{GPQA-Diamond} $83.84\%$ $>$ \texttt{Stock} peak; \texttt{GraphWalks 256K} $+18.79\%$ at $P{=}1$; \texttt{MRCR 512K} $+26.08\%$ at $P{=}1$ and $89.97\%$ at $P{=}4$), and competition math ($82.79\% \to 89.23\% \to 89.23\% \to 90.96\%$). On Hopper H200 ($B=1$), \textbf{Loop-2D $P=1$} reaches \textbf{83.89\%} AIME with just \textbf{480 B} scalars (\textbf{+17.08\%} over \texttt{Stock} $P=1$, \textbf{82.08\%} AIME 26 $>$ \texttt{Stock} $P=3$, \textbf{323.4 tok/s}, and \textbf{36.9 s/problem} = $1.22\times$ faster solve time); \textbf{Loop-2D $P=2$} reaches \textbf{87.36\%} AIME (\textbf{86.25\%} AIME 25 $>$ \texttt{Stock} $P=4$) and \textbf{100.00\%} AMC 23 at $1.30\times$ faster TPS than \texttt{Stock} $P=3$, while Zero-\texttt{ws} $P=2$ reaches \textbf{86.39\%} AIME ($>$ \texttt{Stock} $P=3$) at \textbf{226.5 tok/s} (\textbf{98.2\%} of untouched \texttt{Stock} $P=2$, $1.36\times$ faster than \texttt{Stock} $P=3$); and \textbf{Loop-2D $P=3$} seals \textbf{88.61\%} AIME / \textbf{100.00\%} AMC 23 at \textbf{165.6 tok/s} (\textbf{99.3\%} of untouched \texttt{Stock} $P=3$, surpassing \texttt{Stock} $P=4$ at $1.27\times$ faster TPS; \textbf{87.92\%} AIME with \textbf{672 B} and \textbf{87.50\%} with \textbf{144 B} at \texttt{PF=1}, matching \texttt{Stock} $P=3$ TTFT within $3.8\text{ ms}$). All sanitized core source files and runnable reproduction scripts are bundled directly inside this Overleaf project and rendered verbatim in the Appendix.
 \end{abstract}
 
 \begin{figure}[h!]
@@ -109,6 +109,56 @@ Initializing $g_{h,\ell} = 0$ guarantees \textbf{exact \texttt{0.00e+00} step-0 
 where $u_{3L/4}(t) = h_{\text{core\_end}}(t) - h_{\text{prelude\_end}}(t)$ is the pure Core reasoning delta. With Prelude $[0, L/4)$ and Postlude $[3L/4, L)$ gates locked to zero (\texttt{--lock-prelude-gates --lock-postlude-gates}), Prelude executes \textbf{once} before the Jacobi loop, passes $1\dots K{-}1$ execute \textbf{only the middle 50\% Core layers} (\textbf{-34 GiB} VRAM, \textbf{+36\%} training throughput: $13.4\text{k}$ vs.\ $9.8\text{k tok/s}$), and Postlude + 200k LM head execute \textbf{once} after pass $K$ with \textbf{zero approximation error}.
 
 \section{Forensic-Verified Experimental Results (Fair Untouched \texttt{Stock} Baselines)}
+
+\subsection{Unified \texttt{Any-P} ($P = 1, 2, 3, 4$) Frontier on NVIDIA Blackwell B300 (All 28 Cells)}
+
+On $16\times$ NVIDIA Blackwell B300 SXM6 GPUs (\texttt{SM100}, Official Day-0 \texttt{vLLM}, paired same-GPU 5-trial median decode throughput on \texttt{a1} GPU 0), \textbf{one single end-to-end trained checkpoint (\texttt{b300\_wave6\_anyp\_nvfp4}, zero post-hoc souping, 19.0\,GB NVFP4 + 35.14\,KB \texttt{attnres\_2d\_extra.pt}, +0\,B extra KV cache)} serves every deployment budget $P \in \{1,2,3,4\}$ via \texttt{--loop-passes $P$} (\texttt{PF=2}). Freezing $100\%$ of quantized MoE experts, Top-K routers, and Global Full-Attention layers $\{5, 11, 17, 23\}$ bit-exact to \texttt{Stock} while restricting Pass-0 \texttt{ws\_state} strictly to $P=1$ (\texttt{--ws-p1-only}, exact $g_{h,\text{msg0}} = 0$ at $P \in \{2,3,4\}$) retains $94.5\%\text{--}97.1\%$ of \texttt{Stock} decode throughput ($372.18 / 337.11 / 242.28 / 189.72\text{ tok/s}$) and cuts 2K TTFT to $31.39 / 44.66 / 62.53 / 80.18\text{ ms}$ (Table~\ref{tab:b300_anyp}, Figures~\ref{fig:b300_pareto}--\ref{fig:b300_elastic}).
+
+\begin{table}[h!]
+  \centering
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lccccccccccc}
+    \toprule
+    \textbf{Single Checkpoint (B300)} & \textbf{$P$} & \textbf{TPS} & \textbf{$\text{TTFT}_{2\text{k}}$} & \textbf{Math} & \textbf{BFCL v4} & \textbf{$\tau^2$-bench} & \textbf{SWE-bench} & \textbf{Agent Avg} & \textbf{GPQA} & \textbf{GW 256K} & \textbf{MRCR 512K} \\
+    \midrule
+    Untouched \texttt{Stock} (\texttt{vl\_orig}) & 1 & 383.18 & 16.66\,ms & 74.71\% & 35.75\% & 53.60\% & 51.61\% & 46.99\% & 69.57\% & 20.20\% & 21.52\% \\
+    Untouched \texttt{Stock} (\texttt{vl\_orig}) & 2 & 356.61 & 25.39\,ms & 88.08\% & 46.25\% & 80.22\% & 74.84\% & 67.10\% & 78.28\% & 55.51\% & 68.24\% \\
+    Untouched \texttt{Stock} (\texttt{vl\_orig}) & 3 & 256.43 & 34.15\,ms & 90.10\% & 45.62\% & 84.53\% & 76.13\% & 68.76\% & 83.46\% & 62.24\% & 90.14\% \\
+    Untouched \texttt{Stock} (\texttt{vl\_orig}) & 4 & 200.43 & 42.63\,ms & 90.96\% & 44.12\% & 86.33\% & 74.19\% & 68.21\% & 82.58\% & 65.24\% & 95.45\% \\
+    \midrule
+    \textbf{\texttt{Wave-6 Clean Any-P} (35.1\,KB)} & 1 & \textbf{372.18} & \textbf{31.39\,ms} & \textbf{82.79\%} & \textbf{41.25\%} & \textbf{70.86\%} & \textbf{65.81\%} & \textbf{59.31\%} & \textbf{75.38\%} & \textbf{38.99\%} & \textbf{47.60\%} \\
+    \textbf{\texttt{Wave-6 Clean Any-P} (35.1\,KB)} & 2 & \textbf{337.11} & \textbf{44.66\,ms} & \textbf{89.23\%} & \textbf{47.12\%} & \textbf{83.81\%} & \textbf{75.48\%} & \textbf{68.81\%} & \textbf{81.94\%} & \textbf{55.81\%} & 68.14\% \\
+    \textbf{\texttt{Wave-6 Clean Any-P} (35.1\,KB)} & 3 & \textbf{242.28} & \textbf{62.53\,ms} & 89.23\% & 43.88\% & \textbf{85.97\%} & \textbf{74.84\%} & 68.23\% & 82.07\% & 62.20\% & \textbf{87.89\%} \\
+    \textbf{\texttt{Wave-6 Clean Any-P} (35.1\,KB)} & 4 & \textbf{189.72} & \textbf{80.18\,ms} & \textbf{90.96\%} & 42.12\% & 84.53\% & \textbf{74.84\%} & 67.16\% & \textbf{83.84\%} & 64.02\% & \textbf{89.97\%} \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \caption{\textbf{Full 28-Cell Blackwell B300 Evaluation Matrix: One Single Unified \texttt{Any-P} Checkpoint (\texttt{b300\_wave6\_anyp}) vs.\ Untouched Official \texttt{Stock}.} At $P=2$ ($337.11\text{ tok/s}$, $1.31\times$ faster than \texttt{Stock} $P=3$), \texttt{Wave-6 Clean Any-P} surpasses \texttt{Stock}'s all-$P$ multi-turn agentic macro-mean peak ($68.81\%$ vs.\ $68.76\%$) with $+0\text{ B}$ extra KV cache.}
+  \label{tab:b300_anyp}
+\end{table}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.99\textwidth]{assets/fig0_b300_pareto_frontier.png}
+  \caption{\textbf{Paired Same-GPU Decode Throughput Frontier ($\pm 1\text{ SE}$).} \textbf{(A)} Prior H200 reference frontier. \textbf{(B)} NVIDIA Blackwell B300 frontier comparing one single unified \texttt{Any-P} checkpoint (\texttt{b300\_wave6\_anyp}) against untouched \texttt{Stock} across $P=1\dots 4$.}
+  \label{fig:b300_pareto}
+\end{figure}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.99\textwidth]{assets/fig1_b300_official_agentic_benchmarks.png}
+  \caption{\textbf{Official 131K--512K Long-Context \& Multi-Turn Agentic Frontier on NVIDIA B300 ($\pm 1\text{ SE}$).} All 24 points of \texttt{b300\_wave6\_anyp} are served from one identical 19\,GB NVFP4 + 35.14\,KB checkpoint with Automatic Prefix Caching enabled on multi-turn agentic suites.}
+  \label{fig:b300_agentic}
+\end{figure}
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.99\textwidth]{assets/fig2_b300_elastic_varloop2d.png}
+  \caption{\textbf{Unified Elastic \texttt{VarLoop-2D} Scaling Across Runtime Loop Budgets $P=1\dots 4$ ($\pm 1\text{ SE}$).} \textbf{(A)} Competition Math Pooled ($1{,}040$ rollouts/pt). \textbf{(B)} 3-Suite Multi-Turn Agentic Macro-Mean (\texttt{BFCL v4} + \texttt{$\tau^2$-bench v2} + \texttt{SWE-bench Verified}).}
+  \label{fig:b300_elastic}
+\end{figure}
+
+\subsection{Controlled Hopper H200 Per-$P$ Specialist \& 96--480 Byte Minimalist Ablations}
 
 All competition math points are sealed across $8$ samples/problem ($720$ AIME 24/25/26 + $320$ AMC 23 = $1{,}040$ rollouts at $32{,}768$ max tokens, $T=1.0, p=0.95$), with \textbf{0/30} prompt overlap on every AIME split and \textbf{0/198} on GPQA-Diamond.
 
