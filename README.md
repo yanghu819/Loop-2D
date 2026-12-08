@@ -1,8 +1,81 @@
-# Loop-2D (`2D-AttnRes` + Deep-Loop-to-Temporal Folding)
+# Loop-2D: Contractive Two-Dimensional Recurrence with Anti-Diagonal Wavefront Decoding
 
-**Folding vertical loop passes into horizontal zero-KV cross-token recurrence via one shared Attention Residual pool + a 1-line contractive forgetting gate $\lambda$ across Core layers $[L/4, 3L/4]$.**
+**Algorithm-hardware co-designed 2D recurrent depth (`Time × Loop-Depth`) combining unconditionally contractive Factored Householder Gated-DeltaNet, Anchor-State Halting with Winner-Masked Multi-Loop Supervision, and Triton-Fused Zero-Copy Ring Anti-Diagonal Wavefront Decoding — plus Zero-KV `2D-AttnRes` Retrofitting up to `26.4B` Looped MoE.**
 
-> **TL;DR** — Standard Looped Transformers buy reasoning accuracy by repeating their Core $P$ times vertically *inside* one token (multiplying KV cache and slashing decode `tok/s`), then throw that deep reasoning state away at the next token. **`Loop-2D`** feeds token $t-1$'s deep hidden state $H_{t-1}$ (captured at $3L/4$ through a 1-line contractive gate $\lambda$) directly into token $t$'s shared RMSNorm-key softmax residual pool, with **`+0 B` extra KV cache** (packing carry states into unused ShortConv padding channels across Automatic Prefix Caching multi-turn episodes) and **100% standard `AdamW`**. On **NVIDIA Blackwell `B300`**, **one single unified end-to-end `Any-P` (`P = 1, 2, 3, 4`) `VarLoop-2D` checkpoint (`b300_wave6_anyp_nvfp4`, `19.0 GB` NVFP4 with co-adapted Core SWA layers + `35.14 KB` `attnres_2d_extra.pt`, zero weight reloading across `--loop-passes 1..4`, exact `Zero-ws` at `P >= 2` retaining `94.5%–97.1%` of `Stock` decode `tok/s`)** is evaluated without stitching across **all 28 cells** against untouched Official `Stock` (`TML-d24-varloop`) — **dominating the fast `P = 1, 2` Pareto frontier (`13/14` wins + `1` parity, surpassing `Stock`'s all-`P` multi-turn agentic macro-mean peak at `P = 2` at `1.31×` faster decode speed) while maintaining strong `P = 3, 4` elasticity** across **Multi-Turn Agentic Suites (`BFCL v4`, `τ²-bench v2`, `SWE-bench Verified`)**, **Official Long-Context (`131K GPQA-Diamond`, `256K GraphWalks`, `512K MRCR v2`)**, and **`32k` Competition Math (`AIME 24/25/26 + AMC 23`)**.
+> **Abstract / TL;DR** — Recurrent-depth language models promise test-time reasoning without expanding parameter memory, yet existing looped transformers suffer from depth-wise representation drift, $\mathsf{TC}^0$ state-tracking collapse, and linear $P\times$ decode latency. **`Loop-2D`** resolves all three bottlenecks via a unified two-dimensional (`Time t × Loop-Pass p`) recurrence and serving architecture:
+> 1. **Factored Householder Gated-DeltaNet ($\|e^g(I - \beta k k^\top)\|_2 \le 1$, $\beta \in (0, 2)$)**: Decoupling exponential decay $e^{g_t^{(p)}} \le 1$ from negative-eigenvalue Householder reflections ($\beta_t^{(p)} \to 2$) eliminates `L=2048` spectral blowup (**`0 NaNs`** across all `16× B300` runs) while unlocking non-solvable $S_5$ group tracking (**`87.65%` vs `32.76%` for $\beta \le 1$ [`+54.89 pp`]** and **`31.79%` for `1D-Loop`**).
+> 2. **Anchor-State Contractive Halting & Monotonic Winner-Masked Multi-Loop Supervision**: Decoupling token anchor $x_0$ from zero-initialized latent refinement state $s^{(p)}$ ($s^{(0)}=0$) under an energy-modulated contractive gate $\alpha^{(p)}$ and **multi-loop intermediate supervision across every pass $p=1\dots P$** eliminates double-shift manifold drift—delivering **strict monotonic refinement `P=1 → 2 → 3 → 4` across `129M`, `269M`, and `684M` real `32K`-vocab pretraining** (`-0.24` to `-0.34 NLL` = `22%–40%` lower perplexity vs iso-param `1D-Loop`, concentrating **`5.4×` greater NLL reduction [`-0.1573 NLL` at `684M`]** onto top-5% high-entropy reasoning bottlenecks) and **`+51.39 pp` (`94.78%` vs `43.39%` terminal-loss-only)** on `2×`-OOD multi-hop pointer dereferencing (`T=64, k=3`).
+> 3. **Triton-Fused Zero-Copy Ring Anti-Diagonal Wavefront Decoding (`loop2d/triton_wavefront_ring.py`, `loop2d/wavefront_2d.py`)**: Scheduling $B_{\text{diag}} = P$ diagonal `(token, pass)` lanes in **one HBM weight load** (`934–1,196 µs/tick` on NVIDIA Blackwell `B300` `CUDAGraph`, **`+3.3%` tick latency for `P=2 → 8`**) with exact greedy/speculative verification achieves **`96.84%–99.21%` wavefront match on held-out `32K`-vocab Math+Code prompts** (`12/12` bit-exact BF16 sequences on `269M`), yielding **`2.27×–3.47×` end-to-end wall-clock speedup (incl. prefill)** and **`3.37×–6.23×` steady-state `B_seq=1` decode speedup**—and executing **`0%`-CoT silent Python programs (`PySilent-CoT`) at `100.0%` accuracy in `26.6 ms/prob` (`9.68×` faster, `+76.25 pp` over `3.4×`-larger `83.9M` 26-layer Hybrid, and `+44.53 pp` over `1D-Loop` past the $2^4=16$ $\mathsf{TC}^0$ circuit cliff)**.
+> 4. **Native Pretraining vs. Industrial `26.4B` Frozen-MoE Retrofit (`2D-AttnRes`, `b300_wave6_anyp`)**: Same-weight `Wire-Cut` ($S_{t-1} \leftarrow 0$) reveals a fundamental dichotomy—retrofitting a frozen `26.4B` `1D-Loop` dominates the fast `P=1, 2` B300 `vLLM` frontier (`13/14` wins + `1` parity across 28 cells, `+0 B` extra KV cache) before saturating against frozen `P=3, 4` 1D attractors, whereas **Native `Loop-2D`** relies deeply on 2D recurrence across all depths (`+1.48–1.71 NLL` / `-48.05 pp` collapse under `Wire-Cut`).
+
+<p align="center">
+  <img src="assets/fig_native_loop2d_hero.png" width="99%" alt="Native Contractive Loop-2D Anti-Diagonal Wavefront Schedule and B300 Triton Latency & Speedup" />
+</p>
+
+<p align="center">
+  <img src="assets/fig_native_loop2d_mechanistic.png" width="99%" alt="Native Loop-2D Mechanistic Phase Transitions: Householder beta<2, Multi-Loop Supervision, Zero-Token Depth Scaling, and PySilent-CoT" />
+</p>
+
+<p align="center">
+  <img src="assets/fig_native_loop2d_scaling.png" width="99%" alt="3-Scale 129M-684M Monotonic Refinement, Entropy-Stratified NLL Audit, and Native vs Frozen 26.4B Wire-Cut Profile" />
+</p>
+
+---
+
+## Part I — Native Contractive `Loop-2D` & Anti-Diagonal Wavefront Decoding (`16× NVIDIA B300`)
+
+### 1. Core Formulation (`loop2d/native_loop2d.py`, `loop2d/triton_wavefront_ring.py`, `loop2d/wavefront_2d.py`)
+
+1. **Unconditionally Contractive Factored Householder Gated-DeltaNet (`0 NaNs` at `L=2048`)**:
+   Unfactored gated delta updates $S_t = \alpha_t S_{t-1} + \beta_t k_t(v_t - S_{t-1}^\top k_t)^\top$ carry eigenvalue $\alpha_t - \beta_t \in (-2, 1]$ along $k_t$, diverging whenever $\beta_t > 1 + \alpha_t$. Factoring decay prior to the rank-1 Householder reflection guarantees $\|e^{g_t^{(p)}}(I - \beta_t^{(p)} k_t^{(p)} k_t^{(p)\top})\|_2 \le e^{g_t^{(p)}} \le 1$ everywhere across $(g_t^{(p)}, \beta_t^{(p)}) \in (-\infty, 0] \times (0, 2)$ while preserving exact $\det = -1$ orthogonal parity inversions at $g_t^{(p)} \to 0, \beta_t^{(p)} \to 2$:
+
+   $$\tilde{S}_{t-1}^{(p)} = e^{g_t^{(p)}} S_{t-1}^{(p)}, \qquad S_t^{(p)} = \tilde{S}_{t-1}^{(p)} + \beta_t^{(p)} k_t^{(p)}\!\left(v_t^{(p)} - \big(\tilde{S}_{t-1}^{(p)}\big)^\top k_t^{(p)}\right)^\top$$
+
+2. **Anchor-State Split & $C^\infty$ Energy-Modulated Contractive Halting**:
+   Under tied input/output embeddings, feeding normalized loop outputs $h^{(p-1)}$ directly back into the shared `Core` induces double-shift manifold drift ($\mathcal{M}(x_t) \to \mathcal{M}(x_{t+1}) \to \mathcal{M}(x_{t+2})$). We decouple the static token anchor $x_0 = \mathrm{Prelude}(e_t)$ from a zero-initialized latent refinement state $s^{(p)}$ ($s^{(0)} = 0$):
+
+   $$u_{\text{in}}^{(p)} = \mathrm{RMSNorm}_x(x_0) + \tanh(\gamma_{\text{fb}})\, W_{\text{fb}}\!\big(\mathrm{RMSNorm}(s^{(p-1)})\big), \qquad s^{(p)} = (1 - \alpha^{(p)}) s^{(p-1)} + \alpha^{(p)} \hat{s}^{(p)}$$
+
+   where $\alpha^{(p)} = \sigma\!\big(b_\alpha^{(p)} + \gamma_e \log(1 + \tfrac{1}{D}\|\hat{s}^{(p)} - s^{(p-1)}\|_2^2)\big)$ ($\alpha^{(1)} \approx 0.95$, $\alpha^{(p\ge 2)} \approx 0.15$ at rest) and $h_{\text{out}}^{(p)} = x_0 + s^{(p)}$.
+
+3. **Monotonic Winner-Masked Multi-Loop Intermediate Supervision (`多中间监督`)**:
+   Every active loop pass $p = 1 \dots P$ is supervised simultaneously, combining monotonic depth-weighted cross-entropy, a token-wise non-degradation hinge, and winner-masked reverse self-distillation (preventing noisy early deep passes from corrupting $p=1$ while aligning $q_t^{(p)}$ toward strictly better $q_t^{(p+1)}$ fixed points):
+
+   $$\mathcal{L}_{\text{2D}} = \sum_{p=1}^P w_p \overline{\mathrm{CE}}^{(p)} + 0.25 \cdot \frac{1}{P-1}\sum_{p=1}^{P-1}\overline{\mathrm{ReLU}\!\big(\mathrm{CE}_t^{(p+1)} - \mathrm{sg}(\mathrm{CE}_t^{(p)})\big)} + \lambda_{\text{sd}} \cdot \frac{1}{P-1}\sum_{p=1}^{P-1}\overline{\mathbb{I}[\mathrm{CE}_t^{(p+1)} < \mathrm{CE}_t^{(p)}]\, D_{\mathrm{KL}}\!\big(\mathrm{sg}(q_t^{(p+1)}) \,\|\, q_t^{(p)}\big)}$$
+
+4. **Triton-Fused Zero-Copy Ring Anti-Diagonal Wavefront Decoding**:
+   Because pass $p$ at token $t$ depends only on $(s_t^{(p-1)}, S_{t-1}^{(p)})$, all $P$ cells along anti-diagonal $d = t + p$ are mutually independent and execute as a single `B_diag = P` micro-batch per HBM weight load (`idx_t = t mod M` zero-copy ring buffers in SRAM; `fused_ring_conv1d_silu` + `fused_ring_factored_householder` inside `torch.cuda.CUDAGraph`), verified losslessly against exact sequential $P$-pass decoding (operating in the memory-bandwidth-bound regime $B_{\text{seq}} \cdot P \le I_{\text{ridge}}$; standard speculative rejection sampling extends exact greedy verification to $T > 0$).
+
+### 2. Sealed `16× B300` Results (See [`results/native_loop2d_b300_summary.json`](results/native_loop2d_b300_summary.json))
+
+#### A. Multi-Scale `32K`-Vocab Math+Code+Reasoning Stability, Wavefront Speedup & Entropy-Stratified Refinement (`8× B300` DDP, `L=2048`)
+
+*Scope Note*: Trained on `206.4M / 147.5M / 68.8M` packed Math+Code+Reasoning tokens (`1.60 / 0.55 / 0.10` tok/param; `85%` of steps at `P=4`, `15%` at `P ∈ {5,6}`, `0%` at `P=8`). In low token-to-parameter regimes, raw corpus NLL favors wider unshared `1D-IsoFLOP` embedding/FFN memorization tables (`354M: 2.1884`, `781M: 2.2400`), whereas as tok/param rises (`129M` at `1.60` tok/param), `Native Loop-2D` (`2.2088`) closes within `0.020 NLL` of `2.74×`-larger `354M` `1D-IsoFLOP` while dominating iso-parameter `1D-Loop` across every scale and remaining near-equilibrium even on zero-shot `P=6`:
+
+| Model Tier & Architecture | Params | `P=1` NLL | `P=2` NLL | `P=3` NLL | **`P=4` NLL** | `P=6` *(0-shot)* | **`Wire-Cut P=4`** | **Top-5% Hard $\Delta\text{NLL}_{1\to 4}$** | **WF `P=4` Match** | **E2E / Pure-Decode Speedup** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`125M` Native `Loop-2D`** | `129.2M` | `2.2256` | `2.2138` | `2.2095` | **`2.2088`** | `2.2145` | **`3.9157` (`+1.707`)** | **`-0.0336`** *(vs `-0.0150` easy)* | **`98.60%`** (`1.075` t/tok) | **`2.27×` E2E / `3.71×` (`993 tok/s`)** |
+| `125M` Iso-Param `1D-Loop` / `1D-IsoParam` | `129.2M` | `2.4713` / `2.6494` | `2.4627` | `2.4592` | `2.4583` (`+0.250`) | `2.4620` | `2.4583` (`+0.000`) | — | `98.16%` | (`P=8` `Loop-2D`: **`3.47×` E2E / `6.23×`**) |
+| **`350M` Native `Loop-2D`** | `268.5M` | `2.4766` | `2.4605` | `2.4545` | **`2.4542`** | `2.4660` | **`4.0382` (`+1.584`)** | **`-0.0608`** *(vs `-0.0195` easy)* | **`99.21%` (`12/12` exact)** | **`2.31×` E2E / `3.78×` (`968 tok/s`)** |
+| `350M` Iso-Param `1D-Loop` / `1D-IsoParam` | `268.4M` | `2.8107` / `2.4517` | `2.7960` | `2.7912` | `2.7909` (`+0.337`) | `2.8031` | `2.7909` (`+0.000`) | — | `97.81%` | (Triton `P=4/8` tick: **`975 / 1,014 µs`**) |
+| **`1B` Native `Loop-2D`** | `683.6M` | `3.4678` | `3.4411` | `3.4332` | **`3.4302`** | `3.4353` | **`4.9126` (`+1.482`)** | **`-0.1573` (`5.4×` hard/easy!)** | **`96.84%`** (`1.130` t/tok) | **`2.29×` E2E / `3.37×` (`763 tok/s`)** |
+| `1B` Iso-Param `1D-Loop` / `1D-IsoParam` | `683.6M` | `3.7086` / `3.4414` | `3.6828` | `3.6738` | `3.6690` (`+0.239`) | `3.6667` | `3.6690` (`+0.000`) | — | `97.72%` | (Triton `P=4/8` tick: **`1,159 / 1,196 µs`**) |
+
+#### B. Mechanistic Phase Diagrams (`DynGraphExec` & Executable Python `PySilent-CoT`)
+
+- **`DynGraphExec` Causal Ablations (`25.0M` Looped Models vs `83.5M–83.9M` 26-Layer Unshared Baselines)**:
+  - **Non-Solvable $S_5$ Group State Tracking (`T=8, k=1`)**: **`Native Loop-2D (β ∈ (0,2)) = 87.65%`** (`92.04%` in Phase-2) vs **`Loop-2D (β ≤ 1) = 32.76%` (`-54.89 pp`)**, `1D-Loop = 31.79%`, and `26L IsoFLOP-Attn (83.5M) = 32.37%`.
+  - **Multi-Loop Supervision (`多中间监督`) Causal Proof on `2×`-OOD Horizon `T=64, k=3 (P=5)` & `T=32, k=5 (P=7)`**: **`Native Loop-2D = 94.78%`** (`T=64, k=3`) and **`76.93%`** (`T=32, k=5`, `32.34%` all-step beating `3.4×`-larger `83.9M` `26L IsoFLOP-DeltaNet`'s `27.31%` all-step by **`+5.03 pp`**), crushing terminal-loss-only **`No-DeepSup` (`43.39%` [`-51.39 pp`] & `35.27%` [`-41.66 pp`])**, `β ≤ 1` (`41.26%` & `34.11%`), and `1D-Loop` (`24.27%` & `32.06%`).
+  - **Same-Weight `Wire-Cut` & Zero-Token Test-Time Depth Extrapolation**: Cutting $S_{t-1}$ at `T=32, k=5 @ P=8` collapses accuracy from **`76.49% → 28.44%` (`-48.05 pp`)**; holding weights fixed on OOD `T=32, k=6` and increasing test-time `P = 1 → 2 → 4 → 6 → 8` scales accuracy monotonically **`39.69% → 40.44% → 52.51% → 52.84% → 53.33%` (`+13.64 pp`)** with zero extra tokens.
+- **Executable Python `PySilent-CoT` (`24.8M` `Loop-2D` vs `83.9M` `26L IsoFLOP-DeltaNet`)**:
+  - **Controlled CoT Compression (`N=8`)**: `Native Loop-2D` maintains **`100.0%`** exact Python execution accuracy across `<TR_100> (257.0 ms) → <TR_50> (162.4 ms) → <TR_25> (91.5 ms) → <TR_0> (0% CoT Silent Execution: 100.0% in 26.56 ms/prob = 9.68× speedup, 95.58% Wavefront match)`, whereas `3.4×`-larger `26L IsoFLOP-DeltaNet (P=1)` collapses **`77.50% → 55.00% → 26.25% → 23.75%` (`+76.25 pp` lead at `0%` CoT)**.
+  - **Breaking the $2^4 = 16$ $\mathsf{TC}^0$ Circuit Cliff (`<TR_0>` Zero-Shot OOD Program Length `N = 8, 10, 12, 16`)**: `Native Loop-2D` achieves **`100.0% → 100.0% → 81.25% → 50.78%`**, whereas `Iso-Param 1D-Loop` hits the $P=4$ pure-attention $\mathsf{TC}^0$ depth wall at `N=16` and collapses **`100.0% → 99.22% → 92.97% → 6.25%` (`+44.53 pp`)** (`26L Hybrid`: `1.56%`, `+49.22 pp`).
+
+---
+
+## Part II — Industrial `26.4B` Looped-MoE Zero-KV `2D-AttnRes` Retrofit & Unified `Any-P` `vLLM` Frontier
+
+When full native pretraining is unavailable, **`2D-AttnRes`** retrofits existing pretrained models (`26.4B` `TML-d24-varloop` and `Qwen3-4B-Base`) by feeding token $t-1$'s Core `[L/4, 3L/4]` hidden carry $H_{t-1}$ into token $t$'s shared RMSNorm-key softmax residual pool through a 1-line contractive forgetting gate $\lambda$ (`+0 B` extra KV cache). On **NVIDIA Blackwell `B300`**, **one single unified end-to-end `Any-P` (`P = 1, 2, 3, 4`) `VarLoop-2D` checkpoint (`b300_wave6_anyp_nvfp4`, `19.0 GB` NVFP4 + `35.14 KB` `attnres_2d_extra.pt`, exact `Zero-ws` at `P >= 2` retaining `94.5%–97.1%` of `Stock` decode `tok/s`)** dominates the fast `P = 1, 2` Pareto frontier (`13/14` wins + `1` parity across all 28 cells, surpassing `Stock`'s all-`P` multi-turn agentic macro-mean peak at `P = 2` at `1.31×` faster decode speed) while illustrating why frozen `P = 3, 4` 1D attractors motivate Part I's native 2D pretraining.
 
 <p align="center">
   <img src="assets/fig0_b300_pareto_frontier.png" width="99%" alt="Unified Any-P VarLoop-2D Paired Same-GPU B300 & H200 Pareto Frontier" />

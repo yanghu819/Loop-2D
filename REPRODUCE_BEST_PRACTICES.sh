@@ -42,9 +42,11 @@ run_stage() {
   case "$1" in
     check)
       # 0. CPU/GPU Invariant Suite: 0.00e+00 step-0 identity, Core-Only Half-Model Jacobi,
-      #    Original TR (2,776p) & 2D-AttnRes (189,956p), 96-672 B surgical exports, SFT decontamination.
+      #    Original TR (2,776p) & 2D-AttnRes (189,956p), 96-672 B surgical exports, SFT decontamination,
+      #    plus Native Contractive Loop-2D Factored Householder, Multi-Loop Supervision & 2D Wavefront parity.
       run_cmd env OMP_NUM_THREADS=4 PYTHONPATH=. "$PY" tests/test_2d_attnres.py
       run_cmd env OMP_NUM_THREADS=4 PYTHONPATH=. "$PY" tests/test_2d_attnres_ablations.py
+      run_cmd env OMP_NUM_THREADS=4 PYTHONPATH=. "$PY" tests/test_native_loop2d_wavefront.py
       run_cmd env OMP_NUM_THREADS=4 PYTHONPATH=. "$PY" examples/quickstart_2d_attnres.py
       ;;
 
@@ -312,8 +314,17 @@ run_stage() {
         "$RUNS_DIR/nvfp4_ckpts" "$RUNS_DIR/vllm_pareto_results"
       ;;
 
+    native_loop2d_b300)
+      # E1. Native Contractive Loop-2D (Factored Householder + Anchor-State Contractive Halting +
+      #     Winner-Masked Multi-Loop Supervision + Triton-Fused Zero-Copy Ring Anti-Diagonal Wavefront):
+      run_cmd env PYTHONPATH=. "$PY" scripts/run_stage0_a1_2d_phase_and_pysilent.py --out-dir "$RUNS_DIR/stage0_native_2d"
+      run_cmd torchrun --nproc_per_node="${NPROC_PER_NODE:-8}" scripts/run_stage1_a2_monotonic_scaling_ddp.py --out-dir "$RUNS_DIR/stage1_monotonic_scaling"
+      run_cmd torchrun --nproc_per_node="${NPROC_PER_NODE:-8}" scripts/run_stage1_tier1b_ddp.py
+      ;;
+
     figures)
       run_cmd env PYTHONPATH=. "$PY" scripts/generate_figures.py --out-dir assets --dpi 300
+      run_cmd env PYTHONPATH=. "$PY" scripts/generate_native_loop2d_figures.py --out-dir assets
       ;;
 
     *)

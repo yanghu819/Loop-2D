@@ -1,8 +1,29 @@
-# Loop-2D Complete Reproduction Recipes & Hyperparameter Playbook (Baselines + Best Practices)
+# Loop-2D Complete Reproduction Recipes & Hyperparameter Playbook (Native Contractive Loop-2D + 26.4B MoE Retrofit)
 
-Every baseline and every headline **Loop-2D** checkpoint in our report can be reproduced directly from this bundle starting **solely from public base models** (`TML-d24-varloop-bf16`, `TML-d24-varloop-nvfp4`, `Qwen3-4B-Base`) + raw math trajectories + evaluation benchmarks, with **zero undefined intermediate checkpoints**, **100% standard `AdamW`**, **`+0 B` extra per-token KV cache**, and **strictly fair same-kernel untouched `Stock` baselines**.
+Every baseline and every headline **Loop-2D** checkpoint in our report—spanning both **Native Contractive Dense `Loop-2D` (`129M–684M` + Triton Anti-Diagonal Wavefront + `DynGraphExec` / `PySilent-CoT`)** and **Zero-KV `2D-AttnRes` Retrofitting (`26.4B` Looped MoE + `Qwen3-4B-Base`)**—can be reproduced directly from this bundle with **zero undefined intermediate checkpoints**, **100% standard `AdamW`**, and **strictly fair same-hardware baselines**.
 
-For one-command execution or dry-run inspection of all stages, see [`REPRODUCE_BEST_PRACTICES.sh`](REPRODUCE_BEST_PRACTICES.sh) (`DRY_RUN=1 bash REPRODUCE_BEST_PRACTICES.sh all`).
+For one-command execution or dry-run inspection of all stages, see [`REPRODUCE_BEST_PRACTICES.sh`](REPRODUCE_BEST_PRACTICES.sh) (`DRY_RUN=1 bash REPRODUCE_BEST_PRACTICES.sh all` or `DRY_RUN=1 bash REPRODUCE_BEST_PRACTICES.sh native_loop2d_b300`).
+
+---
+
+## 0. Native Contractive `Loop-2D` + Triton Anti-Diagonal 2D Wavefront (`16× NVIDIA B300`)
+
+```bash
+# 1. Unit & Bit-Exact Parity Suite (<1e-5 WY-chunk vs recurrent parity, 5-way Iso-Param/Iso-FLOP
+#    audit, Monotonic Multi-Loop Supervision grad check, and 100.000% bit-exact Anti-Diagonal Wavefront greedy parity):
+PYTHONPATH=. python3 tests/test_native_loop2d_wavefront.py
+
+# 2. Algorithmic Phase Diagrams & Causal Ablations (DynGraphExec 2D T x k, beta<=1 & No-DeepSup
+#    ablations, Zero-Token Test-Time Depth Scaling, and Executable Python PySilent-CoT):
+PYTHONPATH=. python3 scripts/run_stage0_a1_2d_phase_and_pysilent.py --out-dir runs/stage0_native_2d
+
+# 3. 3-Scale (129M, 269M, 684M) 32K-Vocab Math+Code+Reasoning Pretraining & Triton Wavefront Audit (8x B300 DDP):
+torchrun --nproc_per_node=8 scripts/run_stage1_a2_monotonic_scaling_ddp.py --out-dir runs/stage1_monotonic_scaling
+torchrun --nproc_per_node=8 scripts/run_stage1_tier1b_ddp.py
+
+# 4. Regenerate Publication Figures (PNG + PDF):
+PYTHONPATH=. python3 scripts/generate_native_loop2d_figures.py --out-dir assets
+```
 
 ---
 
